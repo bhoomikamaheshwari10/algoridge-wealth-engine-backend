@@ -1,0 +1,28 @@
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.core.config import settings
+from app.database import models  # noqa: F401  (registers tables)
+from app.database.connection import Base, engine
+from app.modules.module1_investor_profiling.routes import router as module1_router
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    Base.metadata.create_all(bind=engine)
+    yield
+
+
+app = FastAPI(title="AlgoRidge Wealth Engine API", version="0.1.0", lifespan=lifespan)
+
+app.add_middleware(CORSMiddleware, allow_origins=settings.CORS_ORIGINS,
+                   allow_methods=["*"], allow_headers=["*"])
+
+app.include_router(module1_router)
+
+
+@app.get("/health", tags=["System"])
+def health():
+    return {"status": "ok"}
