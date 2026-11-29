@@ -1,0 +1,126 @@
+{
+  "generated_at": "2026-11-29T05:15:58.369654+00:00",
+  "source": "Yahoo Finance symbol search; each symbol verified by downloaded price history and a matching Yahoo name",
+  "entries": [
+    {
+      "symbol": "EMBASSY.NS",
+      "type": "reit",
+      "exchange": "NSE",
+      "name": "Embassy Office Parks REIT",
+      "currency": "INR",
+      "first_date": "2019-04-01",
+      "last_date": "2026-11-27",
+      "points": 1892
+    },
+    {
+      "symbol": "MINDSPACE.NS",
+      "type": "reit",
+      "exchange": "NSE",
+      "name": "Mindspace Business Parks REIT",
+      "currency": "INR",
+      "first_date": "2020-08-07",
+      "last_date": "2026-11-27",
+      "points": 1560
+    },
+    {
+      "symbol": "BIRET.NS",
+      "type": "reit",
+      "exchange": "NSE",
+      "name": "Brookfield India Real Estate Trust",
+      "currency": "INR",
+      "first_date": "2021-02-16",
+      "last_date": "2026-11-27",
+      "points": 1427
+    },
+    {
+      "symbol": "NXST.NS",
+      "type": "reit",
+      "exchange": "NSE",
+      "name": "Nexus Select Trust",
+      "currency": "INR",
+      "first_date": "2023-05-19",
+      "last_date": "2026-11-27",
+      "points": 870
+    },
+    {
+      "symbol": "KRT.BO",
+      "type": "reit",
+      "exchange": "BSE",
+      "name": "Knowledge Realty Trust",
+      "currency": "INR",
+      "first_date": "2025-08-18",
+      "last_date": "2026-11-27",
+      "points": 315
+    },
+    {
+      "symbol": "BAGMANE.BO",
+      "type": "reit",
+      "exchange": "BSE",
+      "name": "Bagmane Prime Office REIT",
+      "currency": "INR",
+      "first_date": "2026-05-14",
+      "last_date": "2026-11-27",
+      "points": 135
+    },
+    {
+      "symbol": "INDIGRID.NS",
+      "type": "invit",
+      "exchange": "NSE",
+      "name": "Indigrid Infrastructure Trust",
+      "currency": "INR",
+      "first_date": "2017-06-06",
+      "last_date": "2026-11-27",
+      "points": 2339
+    },
+    {
+      "symbol": "PGINVIT.NS",
+      "type": "invit",
+      "exchange": "NSE",
+      "name": "Powergrid Infrastructure Investment Trust",
+      "currency": "INR",
+      "first_date": "2021-05-14",
+      "last_date": "2026-11-27",
+      "points": 1370
+    },
+    {
+      "symbol": "IRBINVIT.NS",
+      "type": "invit",
+      "exchange": "NSE",
+      "name": "IRB InvIT Fund",
+      "currency": "INR",
+      "first_date": "2017-06-23",
+      "last_date": "2026-11-27",
+      "points": 2326
+    },
+    {
+      "symbol": "RIIT.BO",
+      "type": "invit",
+      "exchange": "BSE",
+      "name": "Raajmarg Infra Investment Trust",
+      "currency": "INR",
+      "first_date": "2026-03-24",
+      "last_date": "2026-11-27",
+      "points": 167
+    },
+    {
+      "symbol": "INDUSINVIT.BO",
+      "type": "invit",
+      "exchange": "BSE",
+      "name": "Indus Infra Trust",
+      "currency": "INR",
+      "first_date": "2024-03-12",
+      "last_date": "2026-11-27",
+      "points": 667
+    },
+    {
+      "symbol": "CAPINVIT.BO",
+      "type": "invit",
+      "exchange": "BSE",
+      "name": "Capital Infra Trust",
+      "currency": "INR",
+      "first_date": "2026-11-13",
+      "last_date": "2026-11-27",
+      "points": 10
+    }
+  ]
+}

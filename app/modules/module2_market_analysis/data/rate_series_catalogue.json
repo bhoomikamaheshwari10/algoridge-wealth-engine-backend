@@ -1,0 +1,58 @@
+{
+  "generated_note": "Curated interest-rate series. Each period lists the rate in force between from and to (inclusive) and how it was sourced.",
+  "series": [
+    {
+      "id": "ppf",
+      "asset_type": "ppf",
+      "name": "Public Provident Fund (PPF) - declared interest rate",
+      "source": "Government of India, Ministry of Finance (Department of Economic Affairs): quarterly Office Memoranda on small savings interest rates",
+      "verified_on": "2026-11-29",
+      "periods": [
+        {"from": "2020-04-01", "to": "2026-12-31", "rate": 7.1, "basis": "ministry_office_memorandum"}
+      ],
+      "notes": [
+        "The PPF rate is set by the Ministry of Finance every quarter for all small savings schemes. It has been 7.1% per annum since 1 April 2020. The latest notification (Office Memorandum F.No.1/4/2019-NS, dated 30 September 2026) keeps it at 7.1% for 1 October to 31 December 2026.",
+        "PPF interest is calculated monthly on the lowest balance between the 5th and the last day of the month, and is credited at the end of the financial year.",
+        "History before April 2020 is not included yet. It must be checked against the official National Savings Institute table first, because published summaries disagree for some 2019-20 quarters.",
+        "Each value is the rate in force in that month. Months after the last notified quarter are not shown."
+      ]
+    },
+    {
+      "id": "epf",
+      "asset_type": "epf",
+      "name": "Employees' Provident Fund (EPF) - declared interest rate",
+      "source": "EPFO: Interest rate declared on provident fund accumulations since 1952 (official table); the last three years from press reports",
+      "verified_on": "2026-11-29",
+      "periods": [
+        {"from": "2005-04-01", "to": "2006-03-31", "rate": 8.50, "basis": "epfo_table"},
+        {"from": "2006-04-01", "to": "2007-03-31", "rate": 8.50, "basis": "epfo_table"},
+        {"from": "2007-04-01", "to": "2008-03-31", "rate": 8.50, "basis": "epfo_table"},
+        {"from": "2008-04-01", "to": "2009-03-31", "rate": 8.50, "basis": "epfo_table"},
+        {"from": "2009-04-01", "to": "2010-03-31", "rate": 8.50, "basis": "epfo_table"},
+        {"from": "2010-04-01", "to": "2011-03-31", "rate": 9.50, "basis": "epfo_table"},
+        {"from": "2011-04-01", "to": "2012-03-31", "rate": 8.25, "basis": "epfo_table"},
+        {"from": "2012-04-01", "to": "2013-03-31", "rate": 8.50, "basis": "epfo_table"},
+        {"from": "2013-04-01", "to": "2014-03-31", "rate": 8.75, "basis": "epfo_table"},
+        {"from": "2014-04-01", "to": "2015-03-31", "rate": 8.75, "basis": "epfo_table"},
+        {"from": "2015-04-01", "to": "2016-03-31", "rate": 8.80, "basis": "epfo_table"},
+        {"from": "2016-04-01", "to": "2017-03-31", "rate": 8.65, "basis": "epfo_table"},
+        {"from": "2017-04-01", "to": "2018-03-31", "rate": 8.55, "basis": "epfo_table"},
+        {"from": "2018-04-01", "to": "2019-03-31", "rate": 8.65, "basis": "epfo_table"},
+        {"from": "2019-04-01", "to": "2020-03-31", "rate": 8.50, "basis": "epfo_table"},
+        {"from": "2020-04-01", "to": "2021-03-31", "rate": 8.50, "basis": "epfo_table"},
+        {"from": "2021-04-01", "to": "2022-03-31", "rate": 8.10, "basis": "epfo_table"},
+        {"from": "2022-04-01", "to": "2023-03-31", "rate": 8.15, "basis": "epfo_table"},
+        {"from": "2023-04-01", "to": "2024-03-31", "rate": 8.25, "basis": "press_reported"},
+        {"from": "2024-04-01", "to": "2025-03-31", "rate": 8.25, "basis": "press_reported"},
+        {"from": "2025-04-01", "to": "2026-03-31", "rate": 8.25, "basis": "press_reported"}
+      ],
+      "notes": [
+        "EPF interest is declared once a year by the Central Government on the recommendation of the EPFO board and applies to the whole financial year (April to March). The series shows the rate that APPLIED to each year, not the date it was announced.",
+        "Interest is calculated on monthly running balances and credited annually (EPF Scheme, paragraph 60).",
+        "Rates up to 2022-23 come from EPFO's official table of declared rates since 1952 (https://www.epfindia.gov.in/site_docs/PDFs/MiscPDFs/InterestRate_OnPFAccumulationsSince1952.pdf). The rates for 2023-24, 2024-25 and 2025-26 (8.25% each) come from press reports of EPFO board and Finance Ministry decisions and have not yet been checked against an EPFO circular.",
+        "The rate for 2026-27 has not been declared yet, so the series ends on 31 March 2026.",
+        "History before 2005-06 is not included."
+      ]
+    }
+  ]
+}
