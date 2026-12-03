@@ -1,0 +1,4808 @@
+﻿
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\__init__.py =====
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\calculations\__init__.py =====
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\calculations\correlation.py =====
+"""Correlation of periodic returns."""
+from typing import Tuple
+
+import pandas as pd
+
+from app.modules.module2_market_analysis.exceptions import (
+    InsufficientDataError,
+    InvalidRequestError,
+)
+
+
+def correlation_matrix(
+    returns_df: pd.DataFrame, min_overlap: int = 12
+) -> Tuple[pd.DataFrame, int]:
+    """Pearson correlation between columns of RETURNS (never raw prices).
+
+    Only dates where all columns have a return are used. Raises
+    InsufficientDataError when the overlap is too small to be meaningful.
+    Returns (matrix, number_of_overlapping_observations).
+
+    Correlation measures historical co-movement. It does not prove cause and
+    does not guarantee future diversification.
+    """
+    if returns_df.shape[1] < 2:
+        raise InvalidRequestError("At least 2 investments are needed for correlation.")
+    overlap = returns_df.dropna(how="any")
+    n = len(overlap)
+    if n < min_overlap:
+        raise InsufficientDataError(
+            f"Only {n} overlapping return observations; at least {min_overlap} are required."
+        )
+    return overlap.corr(), n
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\calculations\drawdown.py =====
+"""Maximum drawdown."""
+from typing import Optional
+
+import pandas as pd
+
+from app.modules.module2_market_analysis.calculations.returns import (
+    require_valid_prices,
+)
+
+
+def drawdown_series(prices: pd.Series) -> pd.Series:
+    """For every date: how far below the highest value so far (<= 0)."""
+    require_valid_prices(prices)
+    running_peak = prices.cummax()
+    return prices / running_peak - 1
+
+
+def max_drawdown(prices: pd.Series) -> dict:
+    """Worst peak-to-trough fall.
+
+    Returns the depth (negative fraction), the peak date, the trough date and
+    the recovery date (None if the old peak was never regained).
+    """
+    dd = drawdown_series(prices)
+    trough_date = dd.idxmin()
+    peak_date = prices.loc[:trough_date].idxmax()
+    peak_value = prices.loc[peak_date]
+
+    after = prices.loc[trough_date:]
+    recovered = after[after >= peak_value]
+    recovery_date: Optional[pd.Timestamp] = recovered.index[0] if len(recovered) else None
+
+    return {
+        "max_drawdown": float(dd.min()),
+        "peak_date": peak_date.date().isoformat(),
+        "trough_date": trough_date.date().isoformat(),
+        "recovery_date": recovery_date.date().isoformat() if recovery_date is not None else None,
+    }
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\calculations\normalization.py =====
+"""Normalising and aligning series so different investments can be compared."""
+from typing import Dict
+
+import pandas as pd
+
+from app.modules.module2_market_analysis.calculations.returns import (
+    require_valid_prices,
+)
+from app.modules.module2_market_analysis.exceptions import (
+    InsufficientDataError,
+    InvalidRequestError,
+)
+
+# pandas resample codes for each supported frequency
+RESAMPLE_RULES = {"daily": None, "weekly": "W-FRI", "monthly": "ME"}
+
+
+def normalize_to_base(prices: pd.Series, base: float = 100.0) -> pd.Series:
+    """Rescale so the first value equals `base` (default 100).
+
+    This lets a Rs 3,500 stock and a Rs 45 NAV share one chart.
+    """
+    require_valid_prices(prices)
+    return prices / prices.iloc[0] * base
+
+
+def align_series(series_map: Dict[str, pd.Series], frequency: str) -> pd.DataFrame:
+    """Put several series on one common frequency and common dates.
+
+    1. Convert each series to the chosen frequency (last value in each period).
+    2. Keep only dates where EVERY series has a value (inner join).
+    Because of step 2 the table starts at the LATEST first-date of all series,
+    so everything is compared over the same window.
+    """
+    key = (frequency or "").strip().lower()
+    if key not in RESAMPLE_RULES:
+        raise InvalidRequestError(
+            f"Unsupported frequency '{frequency}'. Allowed: {', '.join(RESAMPLE_RULES)}."
+        )
+    if len(series_map) < 2:
+        raise InvalidRequestError("At least 2 series are needed to align.")
+
+    rule = RESAMPLE_RULES[key]
+    resampled = {}
+    for name, s in series_map.items():
+        resampled[name] = s if rule is None else s.resample(rule).last()
+
+    df = pd.DataFrame(resampled).dropna(how="any")
+    if len(df) < 2:
+        raise InsufficientDataError(
+            "The selected investments have fewer than 2 overlapping dates."
+        )
+    return df
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\calculations\returns.py =====
+"""Total return, CAGR and periodic returns.
+
+All results are FRACTIONS: 0.25 means +25%.
+"""
+from typing import Optional
+
+import pandas as pd
+
+from app.modules.module2_market_analysis.exceptions import (
+    InsufficientDataError,
+    InvalidRequestError,
+)
+
+# Annualisation assumptions (periods in one year)
+PERIODS_PER_YEAR = {"daily": 252, "weekly": 52, "monthly": 12}
+DAYS_PER_YEAR = 365.25
+
+
+def get_periods_per_year(frequency: str) -> int:
+    key = (frequency or "").strip().lower()
+    if key not in PERIODS_PER_YEAR:
+        allowed = ", ".join(PERIODS_PER_YEAR.keys())
+        raise InvalidRequestError(
+            f"Unsupported frequency '{frequency}'. Allowed: {allowed}."
+        )
+    return PERIODS_PER_YEAR[key]
+
+
+def require_valid_prices(prices: pd.Series, min_points: int = 2) -> None:
+    """Shared safety check used by the calculation functions."""
+    if not isinstance(prices, pd.Series):
+        raise InvalidRequestError("Prices must be a pandas Series.")
+    if len(prices) < min_points:
+        raise InsufficientDataError(
+            f"At least {min_points} data points are required; got {len(prices)}."
+        )
+    if (prices <= 0).any():
+        raise InvalidRequestError(
+            "Prices must be positive for return calculations."
+        )
+
+
+def total_return(prices: pd.Series) -> float:
+    """(last / first) - 1.  Example: 100 -> 121 gives 0.21 (21%)."""
+    require_valid_prices(prices)
+    return float(prices.iloc[-1] / prices.iloc[0] - 1)
+
+
+def cagr(prices: pd.Series, min_years: float = 1.0) -> Optional[float]:
+    """Compound Annual Growth Rate = (last/first) ** (1/years) - 1.
+
+    Years are measured with real calendar dates (days / 365.25).
+    Returns None when the history is shorter than `min_years`, because
+    annualising a few months of data is misleading.
+    """
+    require_valid_prices(prices)
+    days = (prices.index[-1] - prices.index[0]).days
+    years = days / DAYS_PER_YEAR
+    if years <= 0:
+        raise InsufficientDataError("History must span more than one day.")
+    if years < min_years:
+        return None
+    return float((prices.iloc[-1] / prices.iloc[0]) ** (1 / years) - 1)
+
+
+def periodic_returns(prices: pd.Series) -> pd.Series:
+    """Simple return for each period: price_t / price_(t-1) - 1."""
+    require_valid_prices(prices)
+    return prices.pct_change().dropna()
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\calculations\risk_metrics.py =====
+"""Volatility."""
+import numpy as np
+import pandas as pd
+
+from app.modules.module2_market_analysis.exceptions import InsufficientDataError
+
+
+def annualized_volatility(returns: pd.Series, periods_per_year: int) -> float:
+    """Sample standard deviation of periodic returns x sqrt(periods per year).
+
+    Use 252 for daily stock data, 12 for monthly data, 365 for daily crypto.
+    Never feed daily returns with a monthly factor (or vice versa).
+    """
+    r = returns.dropna()
+    if len(r) < 2:
+        raise InsufficientDataError(
+            "At least 2 return observations are needed to compute volatility."
+        )
+    return float(r.std(ddof=1) * np.sqrt(periods_per_year))
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\catalog.py =====
+"""Metadata describing each supported investment CATEGORY.
+
+This is NOT a list of investments. Individual investments (TCS, a mutual
+fund, ...) are discovered dynamically through each provider's search.
+"""
+from typing import List
+
+from app.modules.module2_market_analysis.schemas import (
+    AssetType, CategoryInfo, ComparisonBasis, DataFrequency, SeriesKind,
+)
+
+MT, FI, LT = "market_traded", "fixed_income", "long_term"
+PRICE = ComparisonBasis.PRICE_RETURN
+RATE = ComparisonBasis.RATE_LEVEL
+
+CATEGORIES: List[CategoryInfo] = [
+    CategoryInfo(
+        id=AssetType.STOCK, name="Stocks / Equities", group=MT,
+        description="Listed company shares. Historical traded prices.",
+        data_frequency=DataFrequency.DAILY, series_kind=SeriesKind.MARKET_PRICE,
+        historical_data_supported=True, comparison_supported=True,
+        comparison_basis=PRICE, geography="India (NSE/BSE) + international",
+        primary_source="Yahoo Finance via yfinance",
+        notes="yfinance is an unofficial wrapper, not an exchange feed. Data may be "
+              "delayed or revised. Check Yahoo's terms before commercial use.",
+    ),
+    CategoryInfo(
+        id=AssetType.MUTUAL_FUND, name="Mutual Funds", group=MT,
+        description="Indian mutual fund schemes. Historical NAV, identified by AMFI scheme code.",
+        data_frequency=DataFrequency.DAILY, series_kind=SeriesKind.NAV,
+        historical_data_supported=True, comparison_supported=True,
+        comparison_basis=PRICE, geography="India",
+        primary_source="AMFI India NAV data, served via the community API MFapi.in",
+        notes="NAV is a per-unit value published once per business day, not a traded "
+              "price. NAV may be missing on some dates. Growth-option NAVs reflect "
+              "reinvested gains; IDCW options do not.",
+    ),
+    CategoryInfo(
+        id=AssetType.ETF, name="ETFs", group=MT,
+        description="Exchange-traded funds. Historical market prices.",
+        data_frequency=DataFrequency.DAILY, series_kind=SeriesKind.MARKET_PRICE,
+        historical_data_supported=True, comparison_supported=True,
+        comparison_basis=PRICE, geography="India + international",
+        primary_source="Yahoo Finance via yfinance",
+        notes="Market price can differ slightly from the ETF's NAV.",
+    ),
+    CategoryInfo(
+        id=AssetType.GOLD, name="Gold", group=MT,
+        description="Gold commodity price.",
+        data_frequency=DataFrequency.MONTHLY, series_kind=SeriesKind.COMMODITY_PRICE,
+        historical_data_supported=True, comparison_supported=True,
+        comparison_basis=PRICE, geography="Global (USD per troy ounce)",
+        primary_source="World Bank Commodity Markets (Pink Sheet)",
+        notes="Monthly averages in USD, not INR and not daily. Cross-asset comparisons "
+              "with INR assets must be resampled to monthly and carry a currency warning.",
+    ),
+    CategoryInfo(
+        id=AssetType.SILVER, name="Silver", group=MT,
+        description="Silver commodity price.",
+        data_frequency=DataFrequency.MONTHLY, series_kind=SeriesKind.COMMODITY_PRICE,
+        historical_data_supported=True, comparison_supported=True,
+        comparison_basis=PRICE, geography="Global (USD per troy ounce)",
+        primary_source="World Bank Commodity Markets (Pink Sheet)",
+        notes="Monthly averages in USD.",
+    ),
+    CategoryInfo(
+        id=AssetType.COMMODITY, name="Other Commodities", group=MT,
+        description="Other commodities in the World Bank Pink Sheet (e.g. crude oil).",
+        data_frequency=DataFrequency.MONTHLY, series_kind=SeriesKind.COMMODITY_PRICE,
+        historical_data_supported=True, comparison_supported=True,
+        comparison_basis=PRICE, geography="Global",
+        primary_source="World Bank Commodity Markets (Pink Sheet)",
+        notes="Units and currency vary per commodity and are reported with each series.",
+    ),
+    CategoryInfo(
+        id=AssetType.REIT, name="REITs", group=MT,
+        description="Real Estate Investment Trusts listed on exchanges.",
+        data_frequency=DataFrequency.DAILY, series_kind=SeriesKind.MARKET_PRICE,
+        historical_data_supported=True, comparison_supported=True,
+        comparison_basis=PRICE, geography="India + international",
+        primary_source="Yahoo Finance via yfinance",
+        notes="Short listing history for Indian REITs. Distributions are excluded from price return.",
+    ),
+    CategoryInfo(
+        id=AssetType.INVIT, name="InvITs", group=MT,
+        description="Infrastructure Investment Trusts listed on exchanges.",
+        data_frequency=DataFrequency.DAILY, series_kind=SeriesKind.MARKET_PRICE,
+        historical_data_supported=True, comparison_supported=True,
+        comparison_basis=PRICE, geography="India",
+        primary_source="Yahoo Finance via yfinance",
+        notes="Short listing history. Distributions are excluded from price return.",
+    ),
+    CategoryInfo(
+        id=AssetType.CRYPTO, name="Cryptocurrency", group=MT,
+        description="Crypto assets. Historical market prices.",
+        data_frequency=DataFrequency.DAILY, series_kind=SeriesKind.MARKET_PRICE,
+        historical_data_supported=True, comparison_supported=True,
+        comparison_basis=PRICE, geography="Global",
+        primary_source="CoinGecko API",
+        notes="Free CoinGecko tier: only the last 365 days of history, low rate limits "
+              "(a free Demo key in .env raises them), and non-commercial use only. "
+              "Crypto trades 365 days a year, so daily annualisation uses 365 periods.",
+    ),
+    CategoryInfo(
+        id=AssetType.FOREX, name="Currency Pairs / Forex", group=MT,
+        description="Exchange rates between currencies.",
+        data_frequency=DataFrequency.DAILY, series_kind=SeriesKind.MARKET_PRICE,
+        historical_data_supported=True, comparison_supported=True,
+        comparison_basis=PRICE, geography="Global",
+        primary_source="Yahoo Finance via yfinance",
+        notes="An exchange rate is not an investment return by itself.",
+    ),
+    CategoryInfo(
+        id=AssetType.GOVERNMENT_BOND, name="Government Bonds", group=FI,
+        description="Sovereign bond yields.",
+        data_frequency=DataFrequency.PERIODIC, series_kind=SeriesKind.YIELD,
+        historical_data_supported=True, comparison_supported=True,
+        comparison_basis=RATE, geography="India",
+        primary_source="RBI Database on Indian Economy (DBIE)",
+        notes="Yield is NOT price and NOT total return. Compared as yield levels only.",
+    ),
+    CategoryInfo(
+        id=AssetType.GSEC, name="Government Securities (G-Secs)", group=FI,
+        description="Central/State government security yields.",
+        data_frequency=DataFrequency.PERIODIC, series_kind=SeriesKind.YIELD,
+        historical_data_supported=True, comparison_supported=True,
+        comparison_basis=RATE, geography="India",
+        primary_source="RBI Database on Indian Economy (DBIE)",
+        notes="Yield is NOT price and NOT total return.",
+    ),
+    CategoryInfo(
+        id=AssetType.TBILL, name="Treasury Bills", group=FI,
+        description="Short-term government discount instruments (cut-off yields).",
+        data_frequency=DataFrequency.PERIODIC, series_kind=SeriesKind.YIELD,
+        historical_data_supported=True, comparison_supported=True,
+        comparison_basis=RATE, geography="India",
+        primary_source="RBI Database on Indian Economy (DBIE)",
+        notes="Auction yields are published per auction, not daily.",
+    ),
+    CategoryInfo(
+        id=AssetType.CORPORATE_BOND, name="Corporate Bonds", group=FI,
+        description="Company-issued bonds.",
+        data_frequency=DataFrequency.PERIODIC, series_kind=SeriesKind.YIELD,
+        historical_data_supported=False, comparison_supported=False,
+        comparison_basis=RATE, geography="India",
+        primary_source="No reliable free historical source identified yet",
+        notes="Free, official historical corporate bond price/yield data is limited. "
+              "Will return a clear 'unavailable' message instead of estimated data.",
+    ),
+    CategoryInfo(
+        id=AssetType.FIXED_DEPOSIT, name="Fixed Deposits", group=FI,
+        description="Bank FD published interest rates by bank and tenure.",
+        data_frequency=DataFrequency.PERIODIC, series_kind=SeriesKind.INTEREST_RATE,
+        historical_data_supported=False, comparison_supported=False,
+        comparison_basis=RATE, geography="India",
+        primary_source="Official bank / RBI published rates (curated catalogue)",
+        notes="No official, machine-readable history of bank FD rates is connected yet, so "
+              "no FD data is shown rather than estimated numbers. FD rates are published "
+              "rates for new deposits, not market returns.",
+    ),
+    CategoryInfo(
+        id=AssetType.PPF, name="PPF", group=LT,
+        description="Public Provident Fund. Government-declared quarterly rates.",
+        data_frequency=DataFrequency.PERIODIC, series_kind=SeriesKind.INTEREST_RATE,
+        historical_data_supported=True, comparison_supported=True,
+        comparison_basis=RATE, geography="India",
+        primary_source="Government of India / Ministry of Finance notifications (curated catalogue)",
+        notes="Administered rate, not a market return.",
+    ),
+    CategoryInfo(
+        id=AssetType.EPF, name="EPF", group=LT,
+        description="Employees' Provident Fund. Declared annual rates.",
+        data_frequency=DataFrequency.PERIODIC, series_kind=SeriesKind.INTEREST_RATE,
+        historical_data_supported=True, comparison_supported=True,
+        comparison_basis=RATE, geography="India",
+        primary_source="EPFO / Government notifications (curated catalogue)",
+        notes="One declared rate per financial year, not a market return.",
+    ),
+    CategoryInfo(
+        id=AssetType.NPS, name="NPS", group=LT,
+        description="National Pension System scheme NAVs.",
+        data_frequency=DataFrequency.DAILY, series_kind=SeriesKind.NAV,
+        historical_data_supported=True, comparison_supported=True,
+        comparison_basis=PRICE, geography="India",
+        primary_source="NPS Trust / PFRDA published scheme NAVs (to be verified)",
+        notes="Availability of a machine-readable official source will be verified "
+              "before this provider is built.",
+    ),    CategoryInfo(
+        id=AssetType.INDEX, name="Market Indices", group=MT,
+        description="Market index levels (for example Nifty 50, Sensex, S&P 500), "
+                    "useful as benchmarks.",
+        data_frequency=DataFrequency.DAILY, series_kind=SeriesKind.MARKET_PRICE,
+        historical_data_supported=True, comparison_supported=True,
+        comparison_basis=PRICE, geography="India + international",
+        primary_source="Yahoo Finance via yfinance",
+        notes="A price index is not directly investable and excludes dividends. Funds "
+              "and ETFs that track it have expenses and tracking error, so their "
+              "returns differ.",
+    ),
+]
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\data\india_reit_invit_catalogue.json =====
+{
+  "generated_at": "2026-11-29T05:15:58.369654+00:00",
+  "source": "Yahoo Finance symbol search; each symbol verified by downloaded price history and a matching Yahoo name",
+  "entries": [
+    {
+      "symbol": "EMBASSY.NS",
+      "type": "reit",
+      "exchange": "NSE",
+      "name": "Embassy Office Parks REIT",
+      "currency": "INR",
+      "first_date": "2019-04-01",
+      "last_date": "2026-11-27",
+      "points": 1892
+    },
+    {
+      "symbol": "MINDSPACE.NS",
+      "type": "reit",
+      "exchange": "NSE",
+      "name": "Mindspace Business Parks REIT",
+      "currency": "INR",
+      "first_date": "2020-08-07",
+      "last_date": "2026-11-27",
+      "points": 1560
+    },
+    {
+      "symbol": "BIRET.NS",
+      "type": "reit",
+      "exchange": "NSE",
+      "name": "Brookfield India Real Estate Trust",
+      "currency": "INR",
+      "first_date": "2021-02-16",
+      "last_date": "2026-11-27",
+      "points": 1427
+    },
+    {
+      "symbol": "NXST.NS",
+      "type": "reit",
+      "exchange": "NSE",
+      "name": "Nexus Select Trust",
+      "currency": "INR",
+      "first_date": "2023-05-19",
+      "last_date": "2026-11-27",
+      "points": 870
+    },
+    {
+      "symbol": "KRT.BO",
+      "type": "reit",
+      "exchange": "BSE",
+      "name": "Knowledge Realty Trust",
+      "currency": "INR",
+      "first_date": "2025-08-18",
+      "last_date": "2026-11-27",
+      "points": 315
+    },
+    {
+      "symbol": "BAGMANE.BO",
+      "type": "reit",
+      "exchange": "BSE",
+      "name": "Bagmane Prime Office REIT",
+      "currency": "INR",
+      "first_date": "2026-05-14",
+      "last_date": "2026-11-27",
+      "points": 135
+    },
+    {
+      "symbol": "INDIGRID.NS",
+      "type": "invit",
+      "exchange": "NSE",
+      "name": "Indigrid Infrastructure Trust",
+      "currency": "INR",
+      "first_date": "2017-06-06",
+      "last_date": "2026-11-27",
+      "points": 2339
+    },
+    {
+      "symbol": "PGINVIT.NS",
+      "type": "invit",
+      "exchange": "NSE",
+      "name": "Powergrid Infrastructure Investment Trust",
+      "currency": "INR",
+      "first_date": "2021-05-14",
+      "last_date": "2026-11-27",
+      "points": 1370
+    },
+    {
+      "symbol": "IRBINVIT.NS",
+      "type": "invit",
+      "exchange": "NSE",
+      "name": "IRB InvIT Fund",
+      "currency": "INR",
+      "first_date": "2017-06-23",
+      "last_date": "2026-11-27",
+      "points": 2326
+    },
+    {
+      "symbol": "RIIT.BO",
+      "type": "invit",
+      "exchange": "BSE",
+      "name": "Raajmarg Infra Investment Trust",
+      "currency": "INR",
+      "first_date": "2026-03-24",
+      "last_date": "2026-11-27",
+      "points": 167
+    },
+    {
+      "symbol": "INDUSINVIT.BO",
+      "type": "invit",
+      "exchange": "BSE",
+      "name": "Indus Infra Trust",
+      "currency": "INR",
+      "first_date": "2024-03-12",
+      "last_date": "2026-11-27",
+      "points": 667
+    },
+    {
+      "symbol": "CAPINVIT.BO",
+      "type": "invit",
+      "exchange": "BSE",
+      "name": "Capital Infra Trust",
+      "currency": "INR",
+      "first_date": "2026-11-13",
+      "last_date": "2026-11-27",
+      "points": 10
+    }
+  ]
+}
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\data\rate_series_catalogue.json =====
+{
+  "generated_note": "Curated interest-rate series. Each period lists the rate in force between from and to (inclusive) and how it was sourced.",
+  "series": [
+    {
+      "id": "ppf",
+      "asset_type": "ppf",
+      "name": "Public Provident Fund (PPF) - declared interest rate",
+      "source": "Government of India, Ministry of Finance (Department of Economic Affairs): quarterly Office Memoranda on small savings interest rates",
+      "verified_on": "2026-11-29",
+      "periods": [
+        {"from": "2020-04-01", "to": "2026-12-31", "rate": 7.1, "basis": "ministry_office_memorandum"}
+      ],
+      "notes": [
+        "The PPF rate is set by the Ministry of Finance every quarter for all small savings schemes. It has been 7.1% per annum since 1 April 2020. The latest notification (Office Memorandum F.No.1/4/2019-NS, dated 30 September 2026) keeps it at 7.1% for 1 October to 31 December 2026.",
+        "PPF interest is calculated monthly on the lowest balance between the 5th and the last day of the month, and is credited at the end of the financial year.",
+        "History before April 2020 is not included yet. It must be checked against the official National Savings Institute table first, because published summaries disagree for some 2019-20 quarters.",
+        "Each value is the rate in force in that month. Months after the last notified quarter are not shown."
+      ]
+    },
+    {
+      "id": "epf",
+      "asset_type": "epf",
+      "name": "Employees' Provident Fund (EPF) - declared interest rate",
+      "source": "EPFO: Interest rate declared on provident fund accumulations since 1952 (official table); the last three years from press reports",
+      "verified_on": "2026-11-29",
+      "periods": [
+        {"from": "2005-04-01", "to": "2006-03-31", "rate": 8.50, "basis": "epfo_table"},
+        {"from": "2006-04-01", "to": "2007-03-31", "rate": 8.50, "basis": "epfo_table"},
+        {"from": "2007-04-01", "to": "2008-03-31", "rate": 8.50, "basis": "epfo_table"},
+        {"from": "2008-04-01", "to": "2009-03-31", "rate": 8.50, "basis": "epfo_table"},
+        {"from": "2009-04-01", "to": "2010-03-31", "rate": 8.50, "basis": "epfo_table"},
+        {"from": "2010-04-01", "to": "2011-03-31", "rate": 9.50, "basis": "epfo_table"},
+        {"from": "2011-04-01", "to": "2012-03-31", "rate": 8.25, "basis": "epfo_table"},
+        {"from": "2012-04-01", "to": "2013-03-31", "rate": 8.50, "basis": "epfo_table"},
+        {"from": "2013-04-01", "to": "2014-03-31", "rate": 8.75, "basis": "epfo_table"},
+        {"from": "2014-04-01", "to": "2015-03-31", "rate": 8.75, "basis": "epfo_table"},
+        {"from": "2015-04-01", "to": "2016-03-31", "rate": 8.80, "basis": "epfo_table"},
+        {"from": "2016-04-01", "to": "2017-03-31", "rate": 8.65, "basis": "epfo_table"},
+        {"from": "2017-04-01", "to": "2018-03-31", "rate": 8.55, "basis": "epfo_table"},
+        {"from": "2018-04-01", "to": "2019-03-31", "rate": 8.65, "basis": "epfo_table"},
+        {"from": "2019-04-01", "to": "2020-03-31", "rate": 8.50, "basis": "epfo_table"},
+        {"from": "2020-04-01", "to": "2021-03-31", "rate": 8.50, "basis": "epfo_table"},
+        {"from": "2021-04-01", "to": "2022-03-31", "rate": 8.10, "basis": "epfo_table"},
+        {"from": "2022-04-01", "to": "2023-03-31", "rate": 8.15, "basis": "epfo_table"},
+        {"from": "2023-04-01", "to": "2024-03-31", "rate": 8.25, "basis": "press_reported"},
+        {"from": "2024-04-01", "to": "2025-03-31", "rate": 8.25, "basis": "press_reported"},
+        {"from": "2025-04-01", "to": "2026-03-31", "rate": 8.25, "basis": "press_reported"}
+      ],
+      "notes": [
+        "EPF interest is declared once a year by the Central Government on the recommendation of the EPFO board and applies to the whole financial year (April to March). The series shows the rate that APPLIED to each year, not the date it was announced.",
+        "Interest is calculated on monthly running balances and credited annually (EPF Scheme, paragraph 60).",
+        "Rates up to 2022-23 come from EPFO's official table of declared rates since 1952 (https://www.epfindia.gov.in/site_docs/PDFs/MiscPDFs/InterestRate_OnPFAccumulationsSince1952.pdf). The rates for 2023-24, 2024-25 and 2025-26 (8.25% each) come from press reports of EPFO board and Finance Ministry decisions and have not yet been checked against an EPFO circular.",
+        "The rate for 2026-27 has not been declared yet, so the series ends on 31 March 2026.",
+        "History before 2005-06 is not included."
+      ]
+    }
+  ]
+}
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\error_handlers.py =====
+"""Consistent error format for Module 2.
+
+FastAPI's default validation error is a long list. For URLs under the Module 2
+prefix we return the SAME shape as every other Module 2 error:
+  {"detail": {"error_code": "invalid_request", "message": "...", "fields": [...]}}
+Every other URL (for example Module 1) keeps FastAPI's default behaviour.
+"""
+from typing import List, Tuple
+
+from fastapi import FastAPI, Request
+from fastapi.exception_handlers import request_validation_exception_handler
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+
+MODULE2_PREFIX = ("/api/v1/market-analysis", "/api/v1/portfolio")  # Modules 2 and 3
+_LOCATION_WORDS = {"query", "body", "path", "header", "cookie"}
+MAX_LISTED = 5
+
+
+def _field_path(loc) -> str:
+    """('body', 'investments', 1, 'symbol') -> 'investments[1].symbol'."""
+    parts: List[str] = []
+    for item in loc:
+        if isinstance(item, int):
+            if parts:
+                parts[-1] = f"{parts[-1]}[{item}]"
+            continue
+        if not parts and item in _LOCATION_WORDS:
+            continue
+        parts.append(str(item))
+    return ".".join(parts) or "request"
+
+
+def _problem(error: dict) -> Tuple[str, str]:
+    """Return (field, plain-language problem) for one validation error."""
+    kind = error.get("type", "")
+    ctx = error.get("ctx") or {}
+    field = _field_path(error.get("loc", ()))
+
+    if kind.startswith("json"):
+        return "request", "The request body is not valid JSON."
+    if kind == "missing":
+        if field == "request":
+            return "request", "A JSON request body is required."
+        return field, "is required."
+    if kind == "string_too_short":
+        return field, f"must have at least {ctx.get('min_length', 1)} character(s)."
+    if kind == "string_too_long":
+        return field, f"must have at most {ctx.get('max_length')} characters."
+    if kind == "string_pattern_mismatch":
+        # Module 2 only uses patterns for symbols and identifiers
+        return field, "has an invalid format. Allowed characters: letters, digits and . - ^ = & _"
+    if kind == "too_short":
+        return field, f"must contain at least {ctx.get('min_length')} item(s)."
+    if kind == "too_long":
+        return field, f"must contain at most {ctx.get('max_length')} item(s)."
+    if kind == "enum":
+        return field, f"must be one of: {ctx.get('expected')}."
+    if kind in ("int_parsing", "int_type"):
+        return field, "must be a whole number."
+    return field, str(error.get("msg", "is invalid."))
+
+
+async def _validation_handler(request: Request, exc: RequestValidationError):
+    if not request.url.path.startswith(MODULE2_PREFIX):
+        return await request_validation_exception_handler(request, exc)
+
+    fields = []
+    for error in exc.errors():
+        field, problem = _problem(error)
+        fields.append({"field": field, "message": problem})
+
+    listed = "; ".join(f"{f['field']}: {f['message']}" for f in fields[:MAX_LISTED])
+    message = f"Invalid input. {listed}"
+    if len(fields) > MAX_LISTED:
+        message += f" (and {len(fields) - MAX_LISTED} more)"
+
+    return JSONResponse(
+        status_code=422,
+        content={"detail": {"error_code": "invalid_request", "message": message, "fields": fields}},
+    )
+
+
+def register_error_handlers(app: FastAPI) -> None:
+    app.add_exception_handler(RequestValidationError, _validation_handler)
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\exceptions.py =====
+"""Custom errors for Module 2.
+
+Each error carries an HTTP status code so the API can return a clear,
+safe message to the client (never a Python traceback).
+"""
+
+
+class MarketDataError(Exception):
+    status_code = 500
+    error_code = "market_data_error"
+
+    def __init__(self, message: str):
+        super().__init__(message)
+        self.message = message
+
+
+class InvalidRequestError(MarketDataError):
+    status_code = 422
+    error_code = "invalid_request"
+
+
+class UnsupportedAssetTypeError(MarketDataError):
+    status_code = 501
+    error_code = "unsupported_asset_type"
+
+
+class InstrumentNotFoundError(MarketDataError):
+    status_code = 404
+    error_code = "instrument_not_found"
+
+
+class DataUnavailableError(MarketDataError):
+    """Provider answered, but there is no usable data for this request."""
+    status_code = 404
+    error_code = "data_unavailable"
+
+
+class InsufficientDataError(MarketDataError):
+    status_code = 422
+    error_code = "insufficient_data"
+
+
+class ProviderTimeoutError(MarketDataError):
+    status_code = 504
+    error_code = "provider_timeout"
+
+
+class ProviderRateLimitError(MarketDataError):
+    status_code = 429
+    error_code = "provider_rate_limited"
+
+
+class ProviderError(MarketDataError):
+    status_code = 502
+    error_code = "provider_error"
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\providers\__init__.py =====
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\providers\base.py =====
+"""The 'contract' every data provider must follow.
+
+Because every provider returns the same HistoricalSeries shape, the services
+and calculation engine never need to know where the data came from.
+"""
+from abc import ABC, abstractmethod
+from dataclasses import dataclass, field
+from datetime import date, datetime, timezone
+from typing import List, Optional, Tuple
+
+import pandas as pd
+
+from app.modules.module2_market_analysis.schemas import (
+    AssetType, DataFrequency, SeriesKind,
+)
+
+
+@dataclass
+class InstrumentInfo:
+    """One search result."""
+    identifier: str            # e.g. "TCS.NS" or AMFI scheme code "120503"
+    name: str
+    asset_type: AssetType
+    exchange: Optional[str] = None
+    market: Optional[str] = None      # e.g. "India"
+    currency: Optional[str] = None
+    source: Optional[str] = None
+
+
+@dataclass
+class SeriesMetadata:
+    identifier: str
+    name: str
+    asset_type: AssetType
+    series_kind: SeriesKind
+    frequency: DataFrequency
+    currency: Optional[str]
+    unit: str                  # e.g. "INR per share", "INR per unit (NAV)", "% per annum"
+    source: str
+    retrieved_at: str = field(
+        default_factory=lambda: datetime.now(timezone.utc).isoformat()
+    )
+    notes: List[str] = field(default_factory=list)
+
+
+@dataclass
+class HistoricalSeries:
+    metadata: SeriesMetadata
+    data: pd.Series            # DatetimeIndex (sorted, unique) -> float values
+
+
+class BaseProvider(ABC):
+    """Subclass this for each data source."""
+
+    asset_types: Tuple[AssetType, ...] = ()
+    source_name: str = ""
+
+    @abstractmethod
+    def search(self, query: str, limit: int = 10) -> List[InstrumentInfo]:
+        """Find instruments by name / symbol / code."""
+
+    @abstractmethod
+    def get_history(
+        self,
+        identifier: str,
+        start: Optional[date] = None,
+        end: Optional[date] = None,
+    ) -> HistoricalSeries:
+        """Return a cleaned historical series. Raise a MarketDataError subclass
+        on failure. NEVER return invented data."""
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\providers\bond_provider.py =====
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\providers\commodity_provider.py =====
+"""Commodity providers: gold, silver and other commodities.
+
+DATA SOURCE: World Bank Commodity Price Data ("The Pink Sheet"), monthly prices.
+- Monthly averages in nominal US dollars (not inflation-adjusted, not month-end prices).
+- Published roughly monthly with about a month's delay.
+- The download link contains a document id that changes with each release, so we
+  find the current link on the World Bank commodity page. If that ever breaks, put
+  the direct link in .env as WORLD_BANK_PINKSHEET_URL.
+- The World Bank's terms of use (attribution) must be checked before commercial use.
+
+One download serves three asset types (gold, silver, commodity). The parsed data is
+cached in memory for 24 hours, and a stale copy is used if a refresh fails.
+"""
+import io
+import logging
+import os
+import re
+import threading
+import time
+from dataclasses import dataclass
+from datetime import date
+from typing import Dict, List, Optional
+
+import httpx
+import pandas as pd
+from dotenv import load_dotenv
+
+from app.modules.module2_market_analysis.exceptions import (
+    InstrumentNotFoundError,
+    MarketDataError,
+    ProviderError,
+    ProviderRateLimitError,
+    ProviderTimeoutError,
+)
+from app.modules.module2_market_analysis.providers.base import (
+    BaseProvider,
+    HistoricalSeries,
+    InstrumentInfo,
+    SeriesMetadata,
+)
+from app.modules.module2_market_analysis.schemas import (
+    AssetType,
+    DataFrequency,
+    SeriesKind,
+)
+
+load_dotenv()
+logger = logging.getLogger(__name__)
+
+PAGE_URL = "https://www.worldbank.org/en/research/commodity-markets"
+LINK_PATTERN = (
+    r'(?:https?://thedocs\.worldbank\.org)?/en/doc/[^"\'\s<>]*CMO-Historical-Data-Monthly\.xlsx'
+)
+HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AlgoRidge-student-project"}
+SHEET_NAME = "Monthly Prices"
+CACHE_TTL_SECONDS = 24 * 60 * 60
+
+
+@dataclass
+class PinkSheetSeries:
+    slug: str
+    name: str
+    unit: str
+    series: pd.Series  # month-end dates -> USD prices
+
+
+@dataclass
+class PinkSheet:
+    updated: Optional[str]
+    items: Dict[str, PinkSheetSeries]
+
+
+_cache: Dict[str, object] = {"time": 0.0, "data": None}
+_lock = threading.Lock()
+
+
+# ---------- downloading ----------
+
+def _http_get(url: str, timeout: float) -> httpx.Response:
+    try:
+        resp = httpx.get(url, headers=HEADERS, timeout=timeout, follow_redirects=True)
+    except httpx.TimeoutException:
+        raise ProviderTimeoutError(
+            "The World Bank data server took too long to respond. Please try again."
+        )
+    except httpx.HTTPError as exc:
+        logger.warning("World Bank connection error: %r", exc)
+        raise ProviderError("Could not reach the World Bank data server. Please try again later.")
+    if resp.status_code == 429:
+        raise ProviderRateLimitError(
+            "The World Bank data server is rate-limiting requests. Please try again later."
+        )
+    if resp.status_code != 200:
+        logger.warning("World Bank server returned HTTP %s for %s", resp.status_code, url)
+        raise ProviderError("The World Bank data server returned an error. Please try again later.")
+    return resp
+
+
+def _resolve_download_url() -> str:
+    override = os.getenv("WORLD_BANK_PINKSHEET_URL", "").strip()
+    if override:
+        return override
+    html = _http_get(PAGE_URL, 30).text
+    for link in re.findall(LINK_PATTERN, html):
+        return "https://thedocs.worldbank.org" + link if link.startswith("/") else link
+    logger.error("No Pink Sheet link found on %s. Page layout may have changed.", PAGE_URL)
+    raise ProviderError(
+        "The commodity data file could not be located right now. Please try again later."
+    )
+
+
+# ---------- parsing ----------
+
+def _slugify(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")[:30].rstrip("_")
+
+
+def _parse(content: bytes) -> PinkSheet:
+    try:
+        raw = pd.read_excel(io.BytesIO(content), sheet_name=SHEET_NAME, header=None)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not read the Pink Sheet workbook: %r", exc)
+        raise ProviderError("The commodity data file could not be read. Its format may have changed.")
+
+    # Date column looks like 1960M01. Find where the data starts.
+    codes = raw.iloc[:, 0].map(lambda v: "" if pd.isna(v) else str(v).strip())
+    is_data = codes.str.fullmatch(r"\d{4}M\d{2}")
+    if not is_data.any() or int(is_data.to_numpy().argmax()) < 2:
+        logger.warning("Pink Sheet layout not recognised (no date rows found)")
+        raise ProviderError("The commodity data file has an unexpected layout.")
+    first = int(is_data.to_numpy().argmax())
+    name_row, unit_row = first - 2, first - 1  # names, then units, then data
+
+    updated = next(
+        (
+            str(v).strip()
+            for v in raw.iloc[:first, 0]
+            if not pd.isna(v) and str(v).strip().lower().startswith("updated")
+        ),
+        None,
+    )
+
+    data = raw.loc[is_data.to_numpy()]
+    dates = pd.DatetimeIndex(
+        pd.to_datetime(codes[is_data].str.replace("M", "-", regex=False) + "-01")
+    ) + pd.offsets.MonthEnd(0)
+
+    items: Dict[str, PinkSheetSeries] = {}
+    for col in range(1, raw.shape[1]):
+        name, unit = raw.iat[name_row, col], raw.iat[unit_row, col]
+        if pd.isna(name) or pd.isna(unit):
+            continue
+        name, unit = str(name).strip(), str(unit).strip()
+        if not unit.startswith("($"):  # skip index columns such as (2010=100)
+            continue
+        values = pd.to_numeric(data.iloc[:, col], errors="coerce").astype(float)
+        values.index = dates
+        if values.dropna().empty:
+            continue
+        slug, n = _slugify(name), 2
+        while slug in items:
+            slug = f"{_slugify(name)[:27]}_{n}"
+            n += 1
+        items[slug] = PinkSheetSeries(slug=slug, name=name, unit=unit, series=values)
+
+    if "gold" not in items or "silver" not in items:
+        logger.warning("Pink Sheet parsed but gold/silver missing: %s", list(items)[:10])
+        raise ProviderError("The commodity data file does not contain the expected gold and silver prices.")
+    return PinkSheet(updated=updated, items=items)
+
+
+def _load() -> PinkSheet:
+    with _lock:
+        now = time.time()
+        cached = _cache["data"]
+        if cached is not None and now - float(_cache["time"]) < CACHE_TTL_SECONDS:
+            return cached  # type: ignore[return-value]
+        try:
+            url = _resolve_download_url()
+            sheet = _parse(_http_get(url, 90).content)
+        except MarketDataError:
+            if cached is not None:
+                logger.warning("Refresh failed; serving the older cached commodity data")
+                return cached  # type: ignore[return-value]
+            raise
+        _cache["time"], _cache["data"] = now, sheet
+        return sheet
+
+
+# ---------- providers ----------
+
+def _unit_label(unit: str) -> str:
+    return unit.strip("()").replace("$", "USD") + " (monthly average)"
+
+
+class PinkSheetProvider(BaseProvider):
+    source_name = "World Bank Commodity Price Data (The Pink Sheet)"
+    label = "commodity"
+    not_found_hint = ""
+
+    def accepts(self, slug: str) -> bool:  # overridden below
+        raise NotImplementedError
+
+    def extra_notes(self, slug: str) -> List[str]:
+        return []
+
+    def _info(self, entry: PinkSheetSeries) -> InstrumentInfo:
+        return InstrumentInfo(
+            identifier=entry.slug,
+            name=entry.name,
+            asset_type=self.asset_types[0],
+            exchange=None,
+            market="Global",
+            currency="USD",
+            source=self.source_name,
+        )
+
+    def search(self, query: str, limit: int = 10) -> List[InstrumentInfo]:
+        sheet = _load()
+        tokens = re.findall(r"[a-z0-9]+", query.lower())
+        if not tokens:
+            return []
+        results = []
+        for slug, entry in sheet.items.items():
+            if not self.accepts(slug):
+                continue
+            text = f"{entry.name.lower()} {slug}"
+            if all(t in text for t in tokens):
+                results.append(self._info(entry))
+        return results[:limit]
+
+    def get_history(
+        self,
+        identifier: str,
+        start: Optional[date] = None,
+        end: Optional[date] = None,
+    ) -> HistoricalSeries:
+        slug = identifier.strip().lower()
+        sheet = _load()
+        entry = sheet.items.get(slug)
+        if entry is None or not self.accepts(slug):
+            raise InstrumentNotFoundError(
+                f"'{identifier}' is not a {self.label} series in the World Bank data. "
+                f"{self.not_found_hint}".strip()
+            )
+
+        notes = [
+            "World Bank Pink Sheet prices are monthly averages in nominal US dollars "
+            "(not adjusted for inflation), not month-end prices. Each value is labelled "
+            "with the last day of its month.",
+            f"{sheet.updated or 'Update date not stated'}. This source normally lags by "
+            "about a month.",
+            "Prices are in US dollars, not INR. For an Indian investor the rupee price "
+            "also depends on the USD/INR exchange rate.",
+            "Monthly averages smooth out price swings, so volatility and drawdown "
+            "calculated from them tend to be LOWER than from month-end or daily prices.",
+            "Source: World Bank, Commodity Price Data (The Pink Sheet). Check the World "
+            "Bank's terms of use (attribution is normally required) before commercial use.",
+        ] + self.extra_notes(slug)
+
+        meta = SeriesMetadata(
+            identifier=slug,
+            name=entry.name,
+            asset_type=self.asset_types[0],
+            series_kind=SeriesKind.COMMODITY_PRICE,
+            frequency=DataFrequency.MONTHLY,
+            currency="USD",
+            unit=_unit_label(entry.unit),
+            source=self.source_name,
+            notes=notes,
+        )
+        return HistoricalSeries(metadata=meta, data=entry.series.copy())
+
+
+class GoldProvider(PinkSheetProvider):
+    asset_types = (AssetType.GOLD,)
+    label = "gold"
+    not_found_hint = "For gold the identifier is 'gold'."
+
+    def accepts(self, slug: str) -> bool:
+        return slug == "gold"
+
+    def extra_notes(self, slug: str) -> List[str]:
+        return [
+            "Before the early 1970s the gold price was officially fixed, so very old "
+            "history is not a free-market price.",
+            "This is the international gold price. Indian retail gold prices also include "
+            "import duty and taxes, so they differ. For an INR gold ETF see GOLDBEES.NS "
+            "(asset type etf).",
+        ]
+
+
+class SilverProvider(PinkSheetProvider):
+    asset_types = (AssetType.SILVER,)
+    label = "silver"
+    not_found_hint = "For silver the identifier is 'silver'."
+
+    def accepts(self, slug: str) -> bool:
+        return slug == "silver"
+
+
+class CommodityProvider(PinkSheetProvider):
+    asset_types = (AssetType.COMMODITY,)
+    label = "commodity"
+    not_found_hint = (
+        "Use GET /search?asset_type=commodity&query=oil to find identifiers such as "
+        "crude_oil_brent. Gold and silver use asset types 'gold' and 'silver'."
+    )
+
+    def accepts(self, slug: str) -> bool:
+        return slug not in ("gold", "silver")
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\providers\crypto_provider.py =====
+"""Crypto provider (CoinGecko API).
+
+DATA SOURCE - please read:
+- CoinGecko publishes aggregated market prices. It is not an exchange.
+- FREE TIER LIMITS: only the last 365 days of history, and low rate limits
+  (about 10-30 calls per minute without a key, about 30 with a free Demo key).
+- CoinGecko's keyless and Demo tiers are for NON-COMMERCIAL use. A commercial
+  deployment needs a paid plan.
+- The optional Demo key is read from the COINGECKO_DEMO_API_KEY environment
+  variable (.env). It is never logged or returned in any response.
+"""
+import logging
+import os
+import re
+import time
+from datetime import date, timedelta
+from typing import Dict, List, Optional, Tuple
+
+import httpx
+import pandas as pd
+from dotenv import load_dotenv
+
+from app.modules.module2_market_analysis.exceptions import (
+    InstrumentNotFoundError,
+    InvalidRequestError,
+    MarketDataError,
+    ProviderError,
+    ProviderRateLimitError,
+    ProviderTimeoutError,
+)
+from app.modules.module2_market_analysis.providers.base import (
+    BaseProvider,
+    HistoricalSeries,
+    InstrumentInfo,
+    SeriesMetadata,
+)
+from app.modules.module2_market_analysis.schemas import (
+    AssetType,
+    DataFrequency,
+    SeriesKind,
+)
+
+load_dotenv()
+logger = logging.getLogger(__name__)
+
+BASE_URL = "https://api.coingecko.com/api/v3"
+TIMEOUT = httpx.Timeout(20.0, connect=10.0)
+MAX_HISTORY_DAYS = 365  # free-tier limit
+HISTORY_CACHE_SECONDS = 60 * 60
+SEARCH_CACHE_SECONDS = 10 * 60
+NAME_CACHE_SECONDS = 24 * 60 * 60
+COIN_ID_PATTERN = re.compile(r"^[a-z0-9][a-z0-9._-]{0,60}$")
+
+# Small in-memory caches keep us inside the free rate limits.
+_history_cache: Dict[Tuple[str, str], Tuple[float, pd.Series]] = {}
+_search_cache: Dict[str, Tuple[float, list]] = {}
+_name_cache: Dict[str, Tuple[float, str]] = {}
+
+
+def _vs_currency() -> str:
+    value = os.getenv("CRYPTO_VS_CURRENCY", "inr").strip().lower()
+    return value if re.fullmatch(r"[a-z]{3,5}", value) else "inr"
+
+
+def _headers() -> dict:
+    headers = {"Accept": "application/json", "User-Agent": "AlgoRidge-student-project"}
+    key = os.getenv("COINGECKO_DEMO_API_KEY", "").strip()
+    if key:
+        headers["x-cg-demo-api-key"] = key
+    return headers
+
+
+def _get_json(path: str, params: Optional[dict] = None):
+    """GET from CoinGecko. Returns parsed JSON, or None on 404.
+
+    Every other problem becomes a safe, clear API error. Details are logged on
+    the server only.
+    """
+    try:
+        resp = httpx.get(
+            f"{BASE_URL}{path}",
+            params=params,
+            headers=_headers(),
+            timeout=TIMEOUT,
+            follow_redirects=True,
+        )
+    except httpx.TimeoutException:
+        raise ProviderTimeoutError(
+            "The crypto data provider took too long to respond. Please try again."
+        )
+    except httpx.HTTPError as exc:
+        logger.warning("CoinGecko connection error: %r", exc)
+        raise ProviderError("Could not reach the crypto data provider. Please try again later.")
+
+    if resp.status_code == 404:
+        return None
+    if resp.status_code == 429:
+        raise ProviderRateLimitError(
+            "The crypto data provider's free tier allows only a limited number of "
+            "requests per minute, and that limit was reached. Please wait a minute and try again."
+        )
+    if resp.status_code != 200:
+        logger.warning("CoinGecko returned HTTP %s for %s", resp.status_code, path)
+        raise ProviderError("The crypto data provider returned an error. Please try again later.")
+    try:
+        return resp.json()
+    except ValueError:
+        logger.warning("CoinGecko returned non-JSON content for %s", path)
+        raise ProviderError("The crypto data provider returned an unreadable response.")
+
+
+def _coin_label(coin: str) -> str:
+    """Friendly name such as 'Bitcoin (BTC)'. Falls back to the id if lookup fails."""
+    now = time.time()
+    cached = _name_cache.get(coin)
+    if cached and now - cached[0] < NAME_CACHE_SECONDS:
+        return cached[1]
+    fallback = coin.replace("-", " ").title()
+    try:
+        data = _get_json("/search", {"query": coin})
+    except MarketDataError:
+        return fallback  # a name lookup problem should never break the history
+    coins = data.get("coins", []) if isinstance(data, dict) else []
+    for item in coins:
+        if item.get("id") == coin and item.get("name"):
+            symbol = item.get("symbol")
+            label = f"{item['name']} ({symbol})" if symbol else item["name"]
+            _name_cache[coin] = (now, label)
+            return label
+    return fallback
+
+
+def _fetch_prices(coin: str, vs: str) -> pd.Series:
+    now = time.time()
+    cached = _history_cache.get((coin, vs))
+    if cached and now - cached[0] < HISTORY_CACHE_SECONDS:
+        return cached[1].copy()
+
+    payload = _get_json(
+        f"/coins/{coin}/market_chart",
+        {"vs_currency": vs, "days": MAX_HISTORY_DAYS, "interval": "daily"},
+    )
+    prices = payload.get("prices") if isinstance(payload, dict) else None
+    if not prices:
+        raise InstrumentNotFoundError(
+            f"No price history found for '{coin}'. The id may be wrong, or the coin may "
+            "not be available in the selected currency. Use "
+            "GET /search?asset_type=crypto to find the right id (for example 'bitcoin')."
+        )
+    try:
+        index = pd.to_datetime([p[0] for p in prices], unit="ms").normalize()  # UTC dates
+        series = pd.Series([p[1] for p in prices], index=index, dtype="float64")
+    except (TypeError, ValueError, IndexError):
+        logger.warning("Unexpected CoinGecko price format for %s", coin)
+        raise ProviderError("The crypto data provider returned an unreadable response.")
+
+    _history_cache[(coin, vs)] = (now, series)
+    return series.copy()
+
+
+class CryptoProvider(BaseProvider):
+    asset_types = (AssetType.CRYPTO,)
+    source_name = "CoinGecko API (aggregated market prices, free tier)"
+
+    def search(self, query: str, limit: int = 10) -> List[InstrumentInfo]:
+        q = query.strip().lower()
+        now = time.time()
+        cached = _search_cache.get(q)
+        if cached and now - cached[0] < SEARCH_CACHE_SECONDS:
+            coins = cached[1]
+        else:
+            data = _get_json("/search", {"query": q})
+            coins = data.get("coins", []) if isinstance(data, dict) else []
+            _search_cache[q] = (now, coins)
+
+        vs = _vs_currency().upper()
+        results: List[InstrumentInfo] = []
+        for item in coins:
+            coin_id, name = item.get("id"), item.get("name")
+            if not coin_id or not name:
+                continue
+            symbol = item.get("symbol")
+            results.append(
+                InstrumentInfo(
+                    identifier=coin_id,
+                    name=f"{name} ({symbol})" if symbol else name,
+                    asset_type=AssetType.CRYPTO,
+                    exchange=None,
+                    market="Global",
+                    currency=vs,
+                    source=self.source_name,
+                )
+            )
+            if len(results) >= limit:
+                break
+        return results
+
+    def get_history(
+        self,
+        identifier: str,
+        start: Optional[date] = None,
+        end: Optional[date] = None,
+    ) -> HistoricalSeries:
+        coin = identifier.strip().lower()
+        if not COIN_ID_PATTERN.match(coin):
+            raise InvalidRequestError(
+                "Crypto identifiers are CoinGecko coin ids such as 'bitcoin' or "
+                "'ethereum'. Use GET /search?asset_type=crypto to find the id."
+            )
+
+        vs = _vs_currency()
+        series = _fetch_prices(coin, vs)  # the free tier always returns the last 365 days
+        label = _coin_label(coin)
+
+        notes = [
+            f"Prices are CoinGecko's aggregated market prices quoted in {vs.upper()}. "
+            "CoinGecko is a data aggregator, not an exchange.",
+            "Crypto trades 24/7. Each value is one daily price (UTC dates). The most "
+            "recent value is a live price at the time of the request, not a daily close.",
+            "Returns shown are price returns only (no staking rewards, airdrops or fees).",
+            "CoinGecko's free tiers are for non-commercial use, with low request limits. "
+            "A commercial product needs a paid plan.",
+        ]
+        limit_start = date.today() - timedelta(days=MAX_HISTORY_DAYS)
+        if start is None or (limit_start - start).days > 7:
+            notes.insert(
+                0,
+                "The free data plan provides only the last 365 days of history, so a "
+                "longer period cannot be shown. Metrics cover the last year only.",
+            )
+
+        meta = SeriesMetadata(
+            identifier=coin,
+            name=label,
+            asset_type=AssetType.CRYPTO,
+            series_kind=SeriesKind.MARKET_PRICE,
+            frequency=DataFrequency.DAILY,
+            currency=vs.upper(),
+            unit=f"{vs.upper()} per coin (daily price, UTC)",
+            source=self.source_name,
+            notes=notes,
+        )
+        return HistoricalSeries(metadata=meta, data=series)
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\providers\etf_provider.py =====
+"""ETF provider (Yahoo Finance)."""
+import re
+from typing import List, Optional
+
+from app.modules.module2_market_analysis.providers.stock_provider import YahooProvider
+from app.modules.module2_market_analysis.schemas import AssetType
+
+
+class EtfProvider(YahooProvider):
+    asset_types = (AssetType.ETF,)
+    quote_types = ("ETF",)
+    # Yahoo sometimes labels Indian ETFs as EQUITY, so also accept by name.
+    keyword_quote_types = ("EQUITY",)
+    name_pattern = re.compile(r"\b(ETF|BEES|EXCHANGE TRADED FUND)\b", re.IGNORECASE)
+    not_found_hint = (
+        "Indian ETFs use the .NS suffix (for example NIFTYBEES.NS). "
+        "US ETFs use plain tickers such as SPY."
+    )
+
+    def describe_unit(self, identifier: str, currency: Optional[str]) -> str:
+        return f"{currency or 'currency'} per unit (closing market price)"
+
+    def specific_notes(self) -> List[str]:
+        return [
+            "This is the ETF's traded market price, which can differ slightly from its "
+            "NAV (premium or discount).",
+            "Closing prices are split-adjusted. Whether dividends are reflected depends on "
+            "the ETF: many Indian index ETFs keep dividends inside the fund, which lifts "
+            "their price, while ETFs that pay distributions out do not include those "
+            "payouts here. So an ETF can differ from the price index it tracks.",
+            "An ETF's return includes fund expenses and tracking error, so it differs "
+            "slightly from the index or asset it follows.",
+        ]
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\providers\fixed_income_provider.py =====
+"""Rate-series providers: PPF and EPF (fixed deposits and others can be added later).
+
+These are ADMINISTERED / PUBLISHED INTEREST RATES, not market prices. They are
+read from a curated, source-cited catalogue (data/rate_series_catalogue.json).
+Nothing is estimated: only periods listed in the catalogue produce data.
+
+Each series is expanded into a monthly step line: one value per month, equal to
+the rate in force on the first day of that month, labelled with the month-end date
+(or today's date for the current, incomplete month).
+"""
+import json
+import logging
+import re
+from datetime import date
+from pathlib import Path
+from typing import List, Optional
+
+import pandas as pd
+
+from app.modules.module2_market_analysis.exceptions import (
+    DataUnavailableError,
+    InstrumentNotFoundError,
+)
+from app.modules.module2_market_analysis.providers.base import (
+    BaseProvider,
+    HistoricalSeries,
+    InstrumentInfo,
+    SeriesMetadata,
+)
+from app.modules.module2_market_analysis.schemas import (
+    AssetType,
+    DataFrequency,
+    SeriesKind,
+)
+
+logger = logging.getLogger(__name__)
+
+CATALOGUE_PATH = (
+    Path(__file__).resolve().parent.parent / "data" / "rate_series_catalogue.json"
+)
+
+
+def _load_entries(asset_type: AssetType) -> List[dict]:
+    try:
+        data = json.loads(CATALOGUE_PATH.read_text(encoding="utf-8"))
+        return [e for e in data.get("series", []) if e.get("asset_type") == asset_type.value]
+    except (OSError, ValueError) as exc:
+        logger.error("Rate catalogue could not be read: %r", exc)
+        raise DataUnavailableError("The interest-rate data is not available right now.")
+
+
+def _expand_monthly(periods: List[dict], today: pd.Timestamp) -> pd.Series:
+    spans = sorted(
+        ((pd.Timestamp(p["from"]), pd.Timestamp(p["to"]), float(p["rate"])) for p in periods),
+        key=lambda span: span[0],
+    )
+    if not spans:
+        raise DataUnavailableError("No rate periods are available for this series.")
+    last_known = min(max(span[1] for span in spans), today)
+    labels, values = [], []
+    for month in pd.period_range(spans[0][0].to_period("M"), last_known.to_period("M"), freq="M"):
+        first_day = month.start_time.normalize()
+        rate = next((r for start, end, r in spans if start <= first_day <= end), None)
+        if rate is None:
+            continue  # a gap in the catalogue: nothing is invented
+        label = month.end_time.normalize()
+        if label > today:
+            label = today
+        labels.append(label)
+        values.append(rate)
+    if not values:
+        raise DataUnavailableError("No rate data is available for this series.")
+    return pd.Series(values, index=pd.DatetimeIndex(labels), dtype="float64")
+
+
+class RateCatalogueProvider(BaseProvider):
+    asset_type = AssetType.PPF
+    label = ""
+    search_words = ""
+
+    def _find(self, identifier: str) -> dict:
+        wanted = identifier.strip().lower()
+        for entry in _load_entries(self.asset_type):
+            if entry["id"].lower() == wanted:
+                return entry
+        raise InstrumentNotFoundError(
+            f"'{identifier}' is not a known {self.label} rate series. "
+            f"Use GET /search?asset_type={self.asset_type.value} to see the available series."
+        )
+
+    def search(self, query: str, limit: int = 10) -> List[InstrumentInfo]:
+        tokens = re.findall(r"[a-z0-9]+", query.lower())
+        if not tokens:
+            return []
+        results: List[InstrumentInfo] = []
+        for entry in _load_entries(self.asset_type):
+            text = f"{entry['name']} {entry['id']} {self.search_words}".lower()
+            if all(token in text for token in tokens):
+                results.append(
+                    InstrumentInfo(
+                        identifier=entry["id"],
+                        name=entry["name"],
+                        asset_type=self.asset_type,
+                        exchange=None,
+                        market="India",
+                        currency="INR",
+                        source=entry["source"],
+                    )
+                )
+        return results[:limit]
+
+    def get_history(
+        self,
+        identifier: str,
+        start: Optional[date] = None,
+        end: Optional[date] = None,
+    ) -> HistoricalSeries:
+        entry = self._find(identifier)
+        series = _expand_monthly(entry["periods"], pd.Timestamp(date.today()))
+
+        notes = [
+            "This is a declared interest RATE (percent per year), not a market price. "
+            "Return, volatility and drawdown measures do not apply to it.",
+            "Source basis of the periods: "
+            + ", ".join(sorted({p["basis"] for p in entry["periods"]}))
+            + f". Last checked against the sources on {entry.get('verified_on', 'an unknown date')}.",
+        ] + list(entry.get("notes", []))
+
+        meta = SeriesMetadata(
+            identifier=entry["id"],
+            name=entry["name"],
+            asset_type=self.asset_type,
+            series_kind=SeriesKind.INTEREST_RATE,
+            frequency=DataFrequency.MONTHLY,
+            currency="INR",
+            unit="% per annum",
+            source=entry["source"],
+            notes=notes,
+        )
+        return HistoricalSeries(metadata=meta, data=series)
+
+
+class PpfProvider(RateCatalogueProvider):
+    asset_types = (AssetType.PPF,)
+    asset_type = AssetType.PPF
+    label = "PPF"
+    search_words = "ppf public provident fund"
+
+
+class EpfProvider(RateCatalogueProvider):
+    asset_types = (AssetType.EPF,)
+    asset_type = AssetType.EPF
+    label = "EPF"
+    search_words = "epf employees provident fund"
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\providers\forex_provider.py =====
+"""Currency pair provider (Yahoo Finance).
+
+Yahoo uses two symbol styles: the full pair USDINR=X and a shorthand INR=X
+(which means USD/INR, with USD implied as the base currency).
+"""
+import re
+from typing import List, Optional
+
+from app.modules.module2_market_analysis.providers.stock_provider import YahooProvider
+from app.modules.module2_market_analysis.schemas import AssetType
+
+PAIR_PATTERN = re.compile(r"^([A-Z]{3})([A-Z]{3})=X$")     # USDINR=X
+USD_SHORT_PATTERN = re.compile(r"^([A-Z]{3})=X$")          # INR=X  (USD base implied)
+
+
+class ForexProvider(YahooProvider):
+    asset_types = (AssetType.FOREX,)
+    quote_types = ("CURRENCY",)
+    show_exchange = False
+    not_found_hint = (
+        "Currency pairs look like USDINR=X or EURINR=X. Yahoo also uses the shorthand "
+        "INR=X for USD/INR."
+    )
+
+    def describe_unit(self, identifier: str, currency: Optional[str]) -> str:
+        symbol = identifier.strip().upper()
+        match = PAIR_PATTERN.match(symbol)
+        if match:
+            base, quote = match.groups()
+            return f"{quote} per 1 {base}"
+        short = USD_SHORT_PATTERN.match(symbol)
+        if short:
+            return f"{short.group(1)} per 1 USD"
+        return "exchange rate (quote currency per 1 unit of base currency)"
+
+    def specific_notes(self) -> List[str]:
+        return [
+            "An exchange rate is the price of one currency in another. It is not an "
+            "investment by itself. A rising rate means the base currency strengthened "
+            "against the quote currency.",
+            "Yahoo's daily close is taken at its own cut-off time and may differ from "
+            "central-bank reference rates.",
+        ]
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\providers\index_provider.py =====
+"""Market index provider (Yahoo Finance). Examples: ^NSEI (Nifty 50), ^BSESN (Sensex)."""
+from typing import List, Optional
+
+from app.modules.module2_market_analysis.providers.stock_provider import YahooProvider
+from app.modules.module2_market_analysis.schemas import AssetType
+
+
+class IndexProvider(YahooProvider):
+    asset_types = (AssetType.INDEX,)
+    quote_types = ("INDEX",)
+    show_exchange = False
+    not_found_hint = (
+        "Index symbols usually start with ^ (for example ^NSEI for Nifty 50, "
+        "^BSESN for Sensex, ^GSPC for the S&P 500)."
+    )
+
+    def describe_unit(self, identifier: str, currency: Optional[str]) -> str:
+        return "index points (price index)"
+
+    def specific_notes(self) -> List[str]:
+        return [
+            "An index is a calculated number, not something you can buy directly. "
+            "Funds and ETFs that track it have expenses and tracking error.",
+            "This is a price index: dividends are NOT included, so returns are price "
+            "returns, not total returns.",
+        ]
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\providers\mutual_fund_provider.py =====
+"""Mutual fund provider (Indian mutual funds, NAV data).
+
+DATA SOURCE - please read:
+- The original source of Indian mutual fund NAVs is AMFI India.
+- AMFI's own history download is limited to 90 days per request, which is
+  impractical for multi-year history of a single scheme in a live API.
+- This provider therefore uses MFapi.in: a free, community-run API that
+  republishes AMFI's NAVs per scheme code. It is NOT operated by AMFI, has no
+  service guarantee, and its terms must be checked before commercial use.
+- To switch to a fully official pipeline later, only this file needs to change.
+"""
+import logging
+import time
+from datetime import date
+from typing import Any, Dict, List, Optional, Tuple
+
+import httpx
+import pandas as pd
+
+from app.modules.module2_market_analysis.exceptions import (
+    InstrumentNotFoundError,
+    InvalidRequestError,
+    ProviderError,
+    ProviderRateLimitError,
+    ProviderTimeoutError,
+)
+from app.modules.module2_market_analysis.providers.base import (
+    BaseProvider,
+    HistoricalSeries,
+    InstrumentInfo,
+    SeriesMetadata,
+)
+from app.modules.module2_market_analysis.schemas import (
+    AssetType,
+    DataFrequency,
+    SeriesKind,
+)
+
+logger = logging.getLogger(__name__)
+
+BASE_URL = "https://api.mfapi.in/mf"
+TIMEOUT = httpx.Timeout(20.0, connect=10.0)
+
+# Past NAVs never change, so caching for a few hours is safe and polite
+# to a free community API.
+CACHE_TTL_SECONDS = 6 * 60 * 60
+_cache: Dict[str, Tuple[float, dict]] = {}
+
+
+def _get_json(url: str, params: Optional[dict] = None) -> Optional[Any]:
+    """GET a URL and return parsed JSON, or None when the server says 404.
+
+    All other problems are converted into safe, clear API errors.
+    """
+    try:
+        resp = httpx.get(url, params=params, timeout=TIMEOUT, follow_redirects=True)
+    except httpx.TimeoutException:
+        raise ProviderTimeoutError(
+            "The mutual fund data provider took too long to respond. Please try again."
+        )
+    except httpx.HTTPError as exc:
+        logger.warning("Mutual fund provider connection error: %r", exc)
+        raise ProviderError(
+            "Could not reach the mutual fund data provider. Please try again later."
+        )
+
+    if resp.status_code == 404:
+        return None
+    if resp.status_code == 429:
+        raise ProviderRateLimitError(
+            "The mutual fund data provider is rate-limiting requests. Please wait a minute and try again."
+        )
+    if resp.status_code != 200:
+        logger.warning("Mutual fund provider returned HTTP %s", resp.status_code)
+        raise ProviderError(
+            "The mutual fund data provider returned an error. Please try again later."
+        )
+    try:
+        return resp.json()
+    except ValueError:
+        logger.warning("Mutual fund provider returned non-JSON content")
+        raise ProviderError("The mutual fund data provider returned an unreadable response.")
+
+
+def _fetch_scheme(code: str) -> Optional[dict]:
+    """Full NAV payload for one scheme code, or None if the code does not exist."""
+    now = time.time()
+    cached = _cache.get(code)
+    if cached and now - cached[0] < CACHE_TTL_SECONDS:
+        return cached[1]
+
+    payload = _get_json(f"{BASE_URL}/{code}")
+    if not isinstance(payload, dict) or not payload.get("data"):
+        return None
+    _cache[code] = (now, payload)
+    return payload
+
+
+def _option_note(name: str) -> str:
+    lower = name.lower()
+    if any(word in lower for word in ("idcw", "dividend", "payout")):
+        return (
+            "This looks like an IDCW/dividend option. Its NAV drops whenever money is "
+            "paid out, so NAV-based returns UNDERSTATE what an investor received. "
+            "For return comparisons, prefer the Growth option of the same plan."
+        )
+    if "growth" in lower:
+        return (
+            "Growth option: gains are reinvested inside the NAV, so NAV return is a "
+            "fair measure of the fund's performance (after fund expenses)."
+        )
+    return (
+        "Check whether this is a Growth or IDCW option. Only Growth NAVs reflect "
+        "reinvested gains."
+    )
+
+
+class MutualFundProvider(BaseProvider):
+    asset_types = (AssetType.MUTUAL_FUND,)
+    source_name = "AMFI India NAV data via MFapi.in (community-maintained, not operated by AMFI)"
+
+    def _as_info(self, code: Any, name: str) -> InstrumentInfo:
+        return InstrumentInfo(
+            identifier=str(code),
+            name=name,
+            asset_type=AssetType.MUTUAL_FUND,
+            exchange=None,
+            market="India",
+            currency="INR",
+            source=self.source_name,
+        )
+
+    def search(self, query: str, limit: int = 10) -> List[InstrumentInfo]:
+        q = query.strip()
+
+        # Searching by scheme code
+        if q.isdigit():
+            payload = _fetch_scheme(q)
+            if payload is None:
+                return []
+            meta = payload.get("meta") or {}
+            return [self._as_info(q, meta.get("scheme_name") or q)]
+
+        # Searching by name
+        data = _get_json(f"{BASE_URL}/search", params={"q": q})
+        if not isinstance(data, list):
+            return []
+        results = []
+        for item in data:
+            code, name = item.get("schemeCode"), item.get("schemeName")
+            if code is None or not name:
+                continue
+            results.append(self._as_info(code, name))
+            if len(results) >= limit:
+                break
+        return results
+
+    def get_history(
+        self,
+        identifier: str,
+        start: Optional[date] = None,
+        end: Optional[date] = None,
+    ) -> HistoricalSeries:
+        # NOTE: this source returns the full history; the history service
+        # trims it to the requested period.
+        code = identifier.strip()
+        if not code.isdigit():
+            raise InvalidRequestError(
+                "Mutual fund scheme codes are numeric (for example 120503). "
+                "Use GET /search?asset_type=mutual_fund to find the code."
+            )
+
+        payload = _fetch_scheme(code)
+        if payload is None:
+            raise InstrumentNotFoundError(
+                f"No NAV data found for scheme code '{code}'. The code may be invalid "
+                "or the scheme may have no published NAV history. "
+                "Use GET /search?asset_type=mutual_fund to find a valid code."
+            )
+
+        rows = payload["data"]
+        dates = pd.to_datetime([r.get("date") for r in rows], format="%d-%m-%Y", errors="coerce")
+        navs = pd.to_numeric([r.get("nav") for r in rows], errors="coerce")
+        series = pd.Series(navs, index=dates)
+        series = series[~series.index.isna()]  # rows with unreadable dates
+
+        meta = payload.get("meta") or {}
+        name = meta.get("scheme_name") or code
+
+        notes = [
+            "NAV (Net Asset Value) is the fund's declared value per unit, normally "
+            "published for business days. Gaps on weekends and holidays are normal, "
+            "not data errors. A few weekend dates (such as month-ends) can also carry a NAV.",
+            _option_note(name),
+            "Direct and Regular plans of the same fund have different NAVs and returns. "
+            "Compare like with like.",
+            "NAV data is a community-maintained copy of AMFI's published NAVs and may lag "
+            "AMFI by a day.",
+        ]
+        if meta.get("fund_house"):
+            notes.append(f"Fund house: {meta['fund_house']}.")
+        if meta.get("scheme_category"):
+            notes.append(f"Category: {meta['scheme_category']}.")
+
+        series_meta = SeriesMetadata(
+            identifier=code,
+            name=name,
+            asset_type=AssetType.MUTUAL_FUND,
+            series_kind=SeriesKind.NAV,
+            frequency=DataFrequency.DAILY,
+            currency="INR",
+            unit="INR per unit (NAV)",
+            source=self.source_name,
+            notes=notes,
+        )
+        return HistoricalSeries(metadata=series_meta, data=series)
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\providers\stock_provider.py =====
+"""Yahoo Finance providers (via the `yfinance` library).
+
+YahooProvider holds all the shared logic. StockProvider (this file) and
+EtfProvider / ForexProvider / IndexProvider (other files) only change a few
+settings, so a new Yahoo-based asset type needs about 20 lines.
+
+IMPORTANT: yfinance is an unofficial wrapper around Yahoo Finance. It is not an
+exchange feed, data can be delayed or revised, and Yahoo's terms of use must be
+checked before using it in a deployed commercial product.
+"""
+import logging
+import re
+import time
+from datetime import date
+from typing import Dict, List, Optional, Tuple
+
+import yfinance as yf
+
+from app.modules.module2_market_analysis.exceptions import (
+    InstrumentNotFoundError,
+    MarketDataError,
+    ProviderError,
+    ProviderRateLimitError,
+    ProviderTimeoutError,
+)
+from app.modules.module2_market_analysis.providers.base import (
+    BaseProvider,
+    HistoricalSeries,
+    InstrumentInfo,
+    SeriesMetadata,
+)
+from app.modules.module2_market_analysis.schemas import (
+    AssetType,
+    DataFrequency,
+    SeriesKind,
+)
+
+logger = logging.getLogger(__name__)
+
+REQUEST_TIMEOUT_SECONDS = 15
+SEARCH_CACHE_SECONDS = 300
+
+# Several providers search Yahoo with the same text. Caching the answer for a few
+# minutes avoids repeated calls (and Yahoo rate limits).
+_search_cache: Dict[Tuple[str, int], Tuple[float, list]] = {}
+
+
+def translate_provider_error(exc: Exception) -> MarketDataError:
+    """Turn any library error into a safe, clear API error.
+
+    The original error is logged on the server only, never shown to the client.
+    """
+    logger.warning("Yahoo Finance call failed: %r", exc)
+    name = type(exc).__name__.lower()
+    msg = str(exc).lower()
+    if "timeout" in name or "timed out" in msg or "timeout" in msg:
+        return ProviderTimeoutError(
+            "The market data provider took too long to respond. Please try again."
+        )
+    if "ratelimit" in name or "too many requests" in msg or "429" in msg:
+        return ProviderRateLimitError(
+            "The market data provider is rate-limiting requests. Please wait a minute and try again."
+        )
+    return ProviderError(
+        "The market data provider returned an error. Please try again later."
+    )
+
+
+def describe_market(symbol: str, exchange: Optional[str]) -> Optional[str]:
+    upper = symbol.upper()
+    if upper.endswith(".NS"):
+        return "India (NSE)"
+    if upper.endswith(".BO"):
+        return "India (BSE)"
+    return exchange
+
+
+def _yahoo_search(query: str, max_results: int) -> list:
+    key = (query.strip().lower(), max_results)
+    now = time.time()
+    cached = _search_cache.get(key)
+    if cached and now - cached[0] < SEARCH_CACHE_SECONDS:
+        return cached[1]
+    try:
+        quotes = yf.Search(query, max_results=max_results).quotes or []
+    except Exception as exc:  # noqa: BLE001
+        raise translate_provider_error(exc)
+    _search_cache[key] = (now, quotes)
+    return quotes
+
+
+class YahooProvider(BaseProvider):
+    """Shared Yahoo Finance logic. Subclasses override the settings below."""
+
+    source_name = "Yahoo Finance (via yfinance, unofficial)"
+
+    # Yahoo 'quoteType' values accepted outright in search
+    quote_types: Tuple[str, ...] = ()
+    # quoteTypes accepted only when the name matches name_pattern
+    keyword_quote_types: Tuple[str, ...] = ()
+    name_pattern: Optional["re.Pattern"] = None
+    # names matching this are never returned by this provider's search
+    exclude_pattern: Optional["re.Pattern"] = None
+
+    not_found_hint = ""
+    show_exchange = True
+
+    # ---- hooks subclasses can override ----
+    def describe_unit(self, identifier: str, currency: Optional[str]) -> str:
+        return f"{currency or 'currency'} per share (closing price)"
+
+    def specific_notes(self) -> List[str]:
+        return []
+
+    def build_notes(self, identifier: str, exchange: Optional[str]) -> List[str]:
+        notes = self.specific_notes()
+        notes.append("Data comes from an unofficial source and may be delayed or revised.")
+        if self.show_exchange:
+            notes.append(f"Exchange: {describe_market(identifier, exchange) or 'unknown'}.")
+        return notes
+
+    # ---- search ----
+    def _accepts(self, quote: dict, name: str) -> bool:
+        if self.exclude_pattern and self.exclude_pattern.search(name):
+            return False
+        qtype = quote.get("quoteType")
+        if qtype in self.quote_types:
+            return True
+        if qtype in self.keyword_quote_types and self.name_pattern is not None:
+            return bool(self.name_pattern.search(name))
+        return False
+
+    def search(self, query: str, limit: int = 10) -> List[InstrumentInfo]:
+        # Ask Yahoo for extra results, because we filter by type afterwards
+        quotes = _yahoo_search(query, min(max(limit * 3, 15), 30))
+        results: List[InstrumentInfo] = []
+        for q in quotes:
+            symbol = q.get("symbol")
+            if not symbol:
+                continue
+            name = q.get("longname") or q.get("shortname") or symbol
+            if not self._accepts(q, name):
+                continue
+            exchange = q.get("exchDisp") or q.get("exchange")
+            results.append(
+                InstrumentInfo(
+                    identifier=symbol,
+                    name=name,
+                    asset_type=self.asset_types[0],
+                    exchange=exchange,
+                    market=describe_market(symbol, exchange),
+                    currency=None,  # confirmed when history is fetched
+                    source=self.source_name,
+                )
+            )
+        return results[:limit]
+
+    # ---- history ----
+    def get_history(
+        self,
+        identifier: str,
+        start: Optional[date] = None,
+        end: Optional[date] = None,
+    ) -> HistoricalSeries:
+        kwargs = {
+            "interval": "1d",
+            "auto_adjust": False,  # raw 'Close' (split-adjusted, dividends NOT added)
+            "actions": False,
+            "timeout": REQUEST_TIMEOUT_SECONDS,
+        }
+        if start is not None:
+            kwargs["start"] = start.isoformat()
+            if end is not None:
+                kwargs["end"] = end.isoformat()
+        else:
+            kwargs["period"] = "max"
+
+        try:
+            ticker = yf.Ticker(identifier)
+            df = ticker.history(**kwargs)
+        except MarketDataError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise translate_provider_error(exc)
+
+        if df is None or df.empty:
+            raise InstrumentNotFoundError(
+                f"No price data found for '{identifier}'. The symbol may be invalid, "
+                "delisted, or have no trading history in the selected period. "
+                f"{self.not_found_hint}".strip()
+            )
+        if "Close" not in df.columns:
+            raise ProviderError("The provider response did not contain closing prices.")
+
+        currency, exchange, name = None, None, None
+        try:
+            meta = ticker.history_metadata or {}
+            currency = meta.get("currency")
+            exchange = meta.get("exchangeName")
+            name = meta.get("longName") or meta.get("shortName")
+        except Exception:  # noqa: BLE001
+            pass
+
+        series_meta = SeriesMetadata(
+            identifier=identifier.upper(),
+            name=name or identifier.upper(),
+            asset_type=self.asset_types[0],
+            series_kind=SeriesKind.MARKET_PRICE,
+            frequency=DataFrequency.DAILY,
+            currency=currency,
+            unit=self.describe_unit(identifier, currency),
+            source=self.source_name,
+            notes=self.build_notes(identifier, exchange),
+        )
+        return HistoricalSeries(metadata=series_meta, data=df["Close"])
+
+
+class StockProvider(YahooProvider):
+    asset_types = (AssetType.STOCK,)
+    quote_types = ("EQUITY",)
+    # Yahoo labels some Indian ETFs (for example Nifty BeES) as EQUITY.
+    # Keep those out of stock search; the ETF provider handles them.
+    exclude_pattern = re.compile(r"\b(ETF|BEES)\b", re.IGNORECASE)
+    not_found_hint = "For NSE use the .NS suffix (e.g. TCS.NS), for BSE use .BO."
+
+    def specific_notes(self) -> List[str]:
+        return [
+            "Closing prices are adjusted for stock splits but dividends are NOT included, "
+            "so returns are price returns, not total returns."
+        ]
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\providers\trust_provider.py =====
+"""REIT and InvIT providers.
+
+Prices come from Yahoo Finance (unofficial). Search uses a catalogue of Indian
+listed trusts that scripts/build_reit_invit_catalogue.py builds and verifies
+against real Yahoo price history. History accepts any Yahoo symbol, so non-Indian
+REITs also work, with a note when the symbol is not in the Indian list.
+"""
+import json
+import logging
+import re
+from pathlib import Path
+from typing import List, Optional
+
+from app.modules.module2_market_analysis.exceptions import DataUnavailableError
+from app.modules.module2_market_analysis.providers.base import InstrumentInfo
+from app.modules.module2_market_analysis.providers.stock_provider import YahooProvider
+from app.modules.module2_market_analysis.schemas import AssetType
+
+logger = logging.getLogger(__name__)
+
+CATALOGUE_PATH = (
+    Path(__file__).resolve().parent.parent / "data" / "india_reit_invit_catalogue.json"
+)
+
+
+def _load_entries(trust_type: str) -> List[dict]:
+    try:
+        data = json.loads(CATALOGUE_PATH.read_text(encoding="utf-8"))
+        return [e for e in data.get("entries", []) if e.get("type") == trust_type]
+    except (OSError, ValueError) as exc:
+        logger.error("REIT/InvIT catalogue could not be read: %r", exc)
+        raise DataUnavailableError("The REIT/InvIT list is not available right now.")
+
+
+class ListedTrustProvider(YahooProvider):
+    trust_type = ""
+    search_words = ""
+    unknown_symbol_note = ""
+
+    def describe_unit(self, identifier: str, currency: Optional[str]) -> str:
+        return f"{currency or 'currency'} per unit (closing market price)"
+
+    def search(self, query: str, limit: int = 10) -> List[InstrumentInfo]:
+        tokens = re.findall(r"[a-z0-9]+", query.lower())
+        if not tokens:
+            return []
+        results: List[InstrumentInfo] = []
+        for entry in _load_entries(self.trust_type):
+            text = f"{entry['name']} {entry['symbol']} {self.search_words}".lower()
+            if all(token in text for token in tokens):
+                results.append(
+                    InstrumentInfo(
+                        identifier=entry["symbol"],
+                        name=entry["name"],
+                        asset_type=self.asset_types[0],
+                        exchange=entry.get("exchange"),
+                        market=f"India ({entry.get('exchange', 'NSE')})",
+                        currency=entry.get("currency", "INR"),
+                        source=self.source_name,
+                    )
+                )
+        return results[:limit]
+
+    def build_notes(self, identifier: str, exchange: Optional[str]) -> List[str]:
+        notes = super().build_notes(identifier, exchange)
+        try:
+            known = {e["symbol"].upper() for e in _load_entries(self.trust_type)}
+        except DataUnavailableError:
+            known = set()
+        if identifier.strip().upper() not in known:
+            notes.insert(0, self.unknown_symbol_note)
+        return notes
+
+
+class ReitProvider(ListedTrustProvider):
+    asset_types = (AssetType.REIT,)
+    trust_type = "reit"
+    search_words = "reit real estate investment trust"
+    not_found_hint = "Use GET /search?asset_type=reit to find the symbol (for example EMBASSY.NS)."
+    unknown_symbol_note = (
+        "This symbol is not in AlgoRidge's verified list of Indian REITs. It is analysed "
+        "as the listed unit you specified."
+    )
+
+    def specific_notes(self) -> List[str]:
+        return [
+            "REIT units trade like shares. The price shown is the traded unit price.",
+            "Under SEBI rules a REIT passes most of its cash flow to unitholders as regular "
+            "distributions. Those payouts are NOT in the price, so price return understates "
+            "what an investor actually received, and the unit price usually dips when a "
+            "distribution is paid.",
+            "Indian REITs have short listing histories (the first listed in 2019), so long "
+            "periods are shortened to the available data.",
+        ]
+
+
+class InvitProvider(ListedTrustProvider):
+    asset_types = (AssetType.INVIT,)
+    trust_type = "invit"
+    search_words = "invit infrastructure investment trust"
+    not_found_hint = "Use GET /search?asset_type=invit to find the symbol (for example INDIGRID.NS)."
+    unknown_symbol_note = (
+        "This symbol is not in AlgoRidge's verified list of Indian InvITs. It is analysed "
+        "as the listed unit you specified."
+    )
+
+    def specific_notes(self) -> List[str]:
+        return [
+            "InvIT units trade like shares. The price shown is the traded unit price.",
+            "An InvIT passes most of its cash flow to unitholders as distributions, which can "
+            "mix interest, dividends and repayment of capital. These payouts are NOT in the "
+            "price, so price return understates what an investor actually received.",
+            "Publicly listed InvITs are few and recent, so long periods are shortened to the "
+            "available data.",
+        ]
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\routes.py =====
+import logging
+from typing import Optional,Union
+
+from fastapi import APIRouter, HTTPException, Query
+
+from app.modules.module2_market_analysis.catalog import CATEGORIES
+from app.modules.module2_market_analysis.exceptions import MarketDataError
+from app.modules.module2_market_analysis.schemas import (
+    AnalysisResponse,
+    AssetType,
+    CategoriesResponse,
+    CompareRequest,
+    CompareResponse,
+    CorrelationAnalysisResponse,
+    CorrelationRequest,
+    HistoryResponse,
+    ImplementationStatus,
+    RateAnalysisResponse,
+    SearchResponse,
+    SearchResultItem,
+)
+from app.modules.module2_market_analysis.services.analysis_service import analyze_investment
+from app.modules.module2_market_analysis.services.comparison_service import compare_investments
+from app.modules.module2_market_analysis.services.correlation_service import correlate_investments
+from app.modules.module2_market_analysis.services.history_service import (
+    DISCLAIMER,
+    get_history_response,
+)
+from app.modules.module2_market_analysis.services.registry import is_available
+from app.modules.module2_market_analysis.services.search_service import search_investments
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(
+    prefix="/api/v1/market-analysis",
+    tags=["Module 2 - Market Analysis"],
+)
+
+ERROR_RESPONSES = {
+    404: {"description": "Investment or data not found"},
+    422: {"description": "Invalid input"},
+    429: {"description": "Data provider rate limit"},
+    501: {"description": "Asset type not supported yet"},
+    502: {"description": "Data provider error"},
+    504: {"description": "Data provider timeout"},
+}
+
+IDENTIFIER_PATTERN = r"^[A-Za-z0-9.\-^=&_]+$"
+
+
+def _http_error(exc: MarketDataError) -> HTTPException:
+    return HTTPException(
+        status_code=exc.status_code,
+        detail={"error_code": exc.error_code, "message": exc.message},
+    )
+
+
+def _unexpected_error() -> HTTPException:
+    return HTTPException(
+        status_code=500,
+        detail={
+            "error_code": "internal_error",
+            "message": "Something went wrong on the server. Please try again later.",
+        },
+    )
+
+
+@router.get(
+    "/categories",
+    response_model=CategoriesResponse,
+    summary="List supported investment categories",
+)
+def list_categories():
+    """Every investment category, its data frequency, what the numbers
+    represent, and whether a working data provider exists yet."""
+    items = []
+    for cat in CATEGORIES:
+        status = (
+            ImplementationStatus.AVAILABLE
+            if is_available(cat.id)
+            else ImplementationStatus.PLANNED
+        )
+        items.append(cat.model_copy(update={"status": status}))
+
+    return CategoriesResponse(
+        total=len(items),
+        available_count=sum(1 for c in items if c.status == ImplementationStatus.AVAILABLE),
+        categories=items,
+        disclaimer=DISCLAIMER,
+    )
+
+
+@router.get(
+    "/search",
+    response_model=SearchResponse,
+    responses=ERROR_RESPONSES,
+    summary="Search investments by name, symbol or code",
+)
+def search(
+    query: str = Query(..., min_length=1, max_length=50, examples=["TCS"]),
+    asset_type: Optional[AssetType] = Query(None, description="Limit the search to one category"),
+    limit: int = Query(10, ge=1, le=25),
+):
+    try:
+        found = search_investments(query, asset_type, limit)
+    except MarketDataError as exc:
+        raise _http_error(exc)
+    except Exception:  # noqa: BLE001
+        logger.exception("Unexpected error in /search")
+        raise _unexpected_error()
+
+    return SearchResponse(
+        query=query,
+        asset_type=asset_type,
+        count=len(found),
+        results=[
+            SearchResultItem(
+                identifier=i.identifier,
+                name=i.name,
+                asset_type=i.asset_type,
+                exchange=i.exchange,
+                market=i.market,
+                currency=i.currency,
+                source=i.source,
+            )
+            for i in found
+        ],
+    )
+
+
+@router.get(
+    "/history",
+    response_model=HistoryResponse,
+    responses=ERROR_RESPONSES,
+    summary="Historical prices / NAV / rates for one investment",
+)
+def history(
+    asset_type: AssetType = Query(..., description="e.g. stock"),
+    identifier: str = Query(
+        ...,
+        min_length=1,
+        max_length=30,
+        pattern=IDENTIFIER_PATTERN,
+        description="Symbol or scheme code, e.g. TCS.NS",
+        examples=["TCS.NS"],
+    ),
+    period: str = Query("1y", description="1y, 3y, 5y, 10y or max"),
+    frequency: str = Query("daily", description="daily, weekly or monthly"),
+):
+    try:
+        return get_history_response(asset_type, identifier, period, frequency)
+    except MarketDataError as exc:
+        raise _http_error(exc)
+    except Exception:  # noqa: BLE001
+        logger.exception("Unexpected error in /history")
+        raise _unexpected_error()
+
+
+@router.get(
+    "/analyze",
+    response_model=Union[AnalysisResponse, RateAnalysisResponse],
+    responses=ERROR_RESPONSES,
+    summary="Return, risk and coverage metrics for one investment",
+)
+def analyze(
+    asset_type: AssetType = Query(..., description="e.g. stock or mutual_fund"),
+    identifier: str = Query(
+        ...,
+        min_length=1,
+        max_length=30,
+        pattern=IDENTIFIER_PATTERN,
+        description="Symbol or scheme code, e.g. TCS.NS or 120503",
+        examples=["TCS.NS"],
+    ),
+    period: str = Query("1y", description="1y, 3y, 5y, 10y or max"),
+    frequency: str = Query("daily", description="daily, weekly or monthly"),
+):
+    """Total return, CAGR, volatility, maximum drawdown, best/worst period and
+    data coverage, with a plain-English explanation of each formula."""
+    try:
+        return analyze_investment(asset_type, identifier, period, frequency)
+    except MarketDataError as exc:
+        raise _http_error(exc)
+    except Exception:  # noqa: BLE001
+        logger.exception("Unexpected error in /analyze")
+        raise _unexpected_error()
+    
+    
+
+@router.post(
+    "/compare",
+    response_model=CompareResponse,
+    responses=ERROR_RESPONSES,
+    summary="Compare several investments",
+)
+def compare(payload: CompareRequest):
+    """Compare 2 to 10 investments over the same dates.
+
+    Returns metrics for each investment, normalized performance lines (base 100),
+    bar-chart data for return/volatility/drawdown, a correlation matrix, and
+    warnings about currency, data type and history-length differences."""
+    try:
+        return compare_investments(payload.investments, payload.period, payload.frequency)
+    except MarketDataError as exc:
+        raise _http_error(exc)
+    except Exception:  # noqa: BLE001
+        logger.exception("Unexpected error in /compare")
+        raise _unexpected_error()
+    
+    
+
+@router.post(
+    "/correlation",
+    response_model=CorrelationAnalysisResponse,
+    responses=ERROR_RESPONSES,
+    summary="Correlation between investments",
+)
+def correlation(payload: CorrelationRequest):
+    """How closely do these investments' periodic returns move together?
+
+    Returns the correlation matrix and a ranked list of pairs with direction and
+    strength. Correlation measures historical co-movement only. It does not show
+    causation and does not guarantee future diversification."""
+    try:
+        return correlate_investments(payload.investments, payload.period, payload.frequency)
+    except MarketDataError as exc:
+        raise _http_error(exc)
+    except Exception:  # noqa: BLE001
+        logger.exception("Unexpected error in /correlation")
+        raise _unexpected_error()
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\schemas.py =====
+"""Pydantic schemas for Module 2 (request/response shapes seen in Swagger)."""
+from enum import Enum
+from typing import List, Optional
+
+from pydantic import BaseModel, Field
+
+
+class AssetType(str, Enum):
+    # Market-traded
+    STOCK = "stock"
+    MUTUAL_FUND = "mutual_fund"
+    ETF = "etf"
+    GOLD = "gold"
+    SILVER = "silver"
+    COMMODITY = "commodity"
+    REIT = "reit"
+    INVIT = "invit"
+    CRYPTO = "crypto"
+    FOREX = "forex"
+    INDEX = "index"
+    # Fixed income
+    GOVERNMENT_BOND = "government_bond"
+    CORPORATE_BOND = "corporate_bond"
+    GSEC = "gsec"
+    TBILL = "tbill"
+    FIXED_DEPOSIT = "fixed_deposit"
+    # Long-term / retirement
+    PPF = "ppf"
+    EPF = "epf"
+    NPS = "nps"
+
+
+class DataFrequency(str, Enum):
+    DAILY = "daily"
+    MONTHLY = "monthly"
+    PERIODIC = "periodic"  # irregular: rates published when they change
+
+
+class SeriesKind(str, Enum):
+    """What the numbers actually ARE. Never mix these up."""
+    MARKET_PRICE = "market_price"
+    NAV = "nav"
+    COMMODITY_PRICE = "commodity_price"
+    YIELD = "yield"
+    INTEREST_RATE = "interest_rate"
+
+
+class ComparisonBasis(str, Enum):
+    PRICE_RETURN = "price_return"  # returns computed from a price/NAV series
+    RATE_LEVEL = "rate_level"      # rates/yields compared as levels, not returns
+
+
+class ImplementationStatus(str, Enum):
+    AVAILABLE = "available"  # a working provider is registered
+    PLANNED = "planned"      # defined, but no provider yet
+
+
+class CategoryInfo(BaseModel):
+    id: AssetType
+    name: str
+    group: str = Field(description="market_traded | fixed_income | long_term")
+    description: str
+    data_frequency: DataFrequency
+    series_kind: SeriesKind
+    historical_data_supported: bool
+    comparison_supported: bool
+    comparison_basis: ComparisonBasis
+    geography: str
+    primary_source: str
+    status: ImplementationStatus = ImplementationStatus.PLANNED
+    notes: Optional[str] = Field(
+        default=None, description="Data limitations the client should know about"
+    )
+
+
+class CategoriesResponse(BaseModel):
+    total: int
+    available_count: int
+    categories: List[CategoryInfo]
+    disclaimer: str
+
+    model_config = {
+        "json_schema_extra": {
+            "example": {
+                "total": 18,
+                "available_count": 0,
+                "categories": [
+                    {
+                        "id": "stock",
+                        "name": "Stocks / Equities",
+                        "group": "market_traded",
+                        "description": "Listed company shares.",
+                        "data_frequency": "daily",
+                        "series_kind": "market_price",
+                        "historical_data_supported": True,
+                        "comparison_supported": True,
+                        "comparison_basis": "price_return",
+                        "geography": "India (NSE/BSE) + international",
+                        "primary_source": "Yahoo Finance via yfinance",
+                        "status": "planned",
+                        "notes": "yfinance is unofficial; data may be delayed.",
+                    }
+                ],
+                "disclaimer": "Educational analysis only. Not investment advice.",
+            }
+        }
+    }
+    # ---------- Step 4: search + history ----------
+
+class SearchResultItem(BaseModel):
+    identifier: str = Field(description="Symbol or scheme code to use in /history")
+    name: str
+    asset_type: AssetType
+    exchange: Optional[str] = None
+    market: Optional[str] = None
+    currency: Optional[str] = None
+    source: Optional[str] = None
+
+
+class SearchResponse(BaseModel):
+    query: str
+    asset_type: Optional[AssetType] = None
+    count: int
+    results: List[SearchResultItem]
+
+
+class HistoryPoint(BaseModel):
+    date: str = Field(description="YYYY-MM-DD")
+    value: float
+
+
+class DataQuality(BaseModel):
+    raw_points: int
+    valid_points: int
+    dropped_missing: int
+    dropped_non_positive: int
+    dropped_duplicates: int
+
+
+class HistoryResponse(BaseModel):
+    identifier: str
+    name: str
+    asset_type: AssetType
+    series_kind: SeriesKind
+    currency: Optional[str] = None
+    unit: str
+    source: str
+    native_frequency: DataFrequency
+    returned_frequency: str
+    period: str
+    start_date: str
+    end_date: str
+    first_value: float
+    latest_value: float
+    latest_date: str
+    points_count: int
+    data_quality: DataQuality
+    notes: List[str]
+    retrieved_at: str = Field(description="UTC time this data was fetched")
+    data: List[HistoryPoint]
+    disclaimer: str
+    # ---------- Step 6: single-investment analysis ----------
+
+class AnalysisMetrics(BaseModel):
+    total_return_pct: float = Field(description="Total change from first to last value, in %")
+    cagr_pct: Optional[float] = Field(
+        default=None, description="Compound annual growth rate in %. Null if history is under ~11 months"
+    )
+    annualized_volatility_pct: Optional[float] = Field(
+        default=None, description="Std deviation of periodic returns, annualized, in %"
+    )
+    max_drawdown_pct: float = Field(description="Worst peak-to-trough fall, in % (negative)")
+    max_drawdown_peak_date: str
+    max_drawdown_trough_date: str
+    max_drawdown_recovery_date: Optional[str] = Field(
+        default=None, description="Null if the old peak has not been regained"
+    )
+    best_period_return_pct: float
+    best_period_date: str
+    worst_period_return_pct: float
+    worst_period_date: str
+    positive_periods_pct: float = Field(description="Share of periods with a positive return, in %")
+    return_period_unit: str = Field(description="day, week or month")
+    periods_per_year_used: int
+
+
+class DataCoverage(BaseModel):
+    requested_period: str
+    requested_start_date: Optional[str] = None
+    first_data_date: str
+    last_data_date: str
+    history_years: float
+    points_count: int
+    shorter_than_requested: bool
+    data_quality: DataQuality
+
+
+class AnalysisResponse(BaseModel):
+    analysis_type: str = Field(default="price_return", description="price_return or rate_level")
+    identifier: str
+    name: str
+    asset_type: AssetType
+    series_kind: SeriesKind
+    currency: Optional[str] = None
+    unit: str
+    source: str
+    native_frequency: DataFrequency
+    analysis_frequency: str
+    first_value: float
+    latest_value: float
+    latest_date: str
+    metrics: AnalysisMetrics
+    coverage: DataCoverage
+    methodology: List[str]
+    notes: List[str]
+    retrieved_at: str
+    disclaimer: str
+    
+    # ---------- Step 7: comparison ----------
+
+class CompareInvestmentRef(BaseModel):
+    asset_type: AssetType
+    symbol: str = Field(
+        min_length=1,
+        max_length=30,
+        pattern=r"^[A-Za-z0-9.\-^=&_]+$",
+        description="Symbol or scheme code, e.g. TCS.NS or 120503",
+    )
+
+
+class CompareRequest(BaseModel):
+    investments: List[CompareInvestmentRef] = Field(min_length=2, max_length=10)
+    period: str = Field(default="5y", description="1y, 3y, 5y, 10y or max")
+    frequency: str = Field(default="monthly", description="daily, weekly or monthly")
+
+    model_config = {
+        "json_schema_extra": {
+            "example": {
+                "investments": [
+                    {"asset_type": "stock", "symbol": "TCS.NS"},
+                    {"asset_type": "stock", "symbol": "INFY.NS"},
+                    {"asset_type": "stock", "symbol": "RELIANCE.NS"},
+                ],
+                "period": "5y",
+                "frequency": "monthly",
+            }
+        }
+    }
+
+
+class ComparisonMetrics(BaseModel):
+    total_return_pct: float
+    cagr_pct: Optional[float] = Field(
+        default=None, description="Null if the common window is under ~11 months"
+    )
+    annualized_volatility_pct: Optional[float] = None
+    max_drawdown_pct: float
+    max_drawdown_peak_date: str
+    max_drawdown_trough_date: str
+    max_drawdown_recovery_date: Optional[str] = None
+
+
+class CompareInvestmentResult(BaseModel):
+    id: str = Field(description="Unique key used in the chart data, e.g. stock:TCS.NS")
+    identifier: str
+    name: str
+    asset_type: AssetType
+    series_kind: SeriesKind
+    currency: Optional[str] = None
+    unit: str
+    source: str
+    native_frequency: DataFrequency
+    history_start: str = Field(
+        description="First date of this investment's own history at the comparison "
+        "frequency (month-end label when monthly)"
+    )
+    history_end: str
+    first_value: float = Field(description="Value at the start of the common window")
+    last_value: float = Field(description="Value at the end of the common window")
+    metrics: ComparisonMetrics
+
+
+class ComparisonWindow(BaseModel):
+    requested_period: str
+    requested_start_date: Optional[str] = None
+    start_date: str
+    end_date: str
+    aligned_points: int
+    history_years: float
+    shorter_than_requested: bool
+    limited_by: Optional[str] = Field(
+        default=None,
+        description="id of the investment whose later start date shortened the window",
+    )
+
+
+class NormalizedSeries(BaseModel):
+    id: str
+    label: str
+    values: List[float] = Field(description="One value per date in `dates`, starting at 100")
+
+
+class PerformanceChart(BaseModel):
+    base_value: float
+    dates: List[str]
+    series: List[NormalizedSeries]
+
+
+class BarPoint(BaseModel):
+    id: str
+    label: str
+    value: Optional[float] = None
+
+
+class BarCharts(BaseModel):
+    total_return_pct: List[BarPoint]
+    annualized_volatility_pct: List[BarPoint]
+    max_drawdown_pct: List[BarPoint]
+
+
+class CorrelationResult(BaseModel):
+    ids: List[str]
+    labels: List[str]
+    matrix: List[List[Optional[float]]] = Field(
+        description="matrix[i][j] = correlation between ids[i] and ids[j], from -1 to +1"
+    )
+    observations: int = Field(description="Number of overlapping return observations used")
+    return_frequency: str
+
+
+class RateInvestmentResult(BaseModel):
+    id: str
+    identifier: str
+    name: str
+    asset_type: AssetType
+    series_kind: SeriesKind
+    currency: Optional[str] = None
+    unit: str
+    source: str
+    native_frequency: DataFrequency
+    history_start: str
+    history_end: str
+    first_rate_pct: float
+    latest_rate_pct: float
+    average_rate_pct: float = Field(description="Simple average of the rate values in the common window")
+    minimum_rate_pct: float
+    maximum_rate_pct: float
+    change_over_window_pp: float = Field(description="Last rate minus first rate, in percentage points")
+    number_of_rate_changes: int
+    accrual_total_return_pct: Optional[float] = Field(
+        default=None,
+        description="Illustration only: growth of 100 at the declared rate over the window. "
+        "Null for series where this does not apply",
+    )
+
+
+class RateVsMarketRow(BaseModel):
+    market_id: str
+    market_label: str
+    rate_id: str
+    rate_label: str
+    market_total_return_pct: float
+    market_cagr_pct: Optional[float] = None
+    rate_average_pct: float
+    rate_accrual_total_return_pct: Optional[float] = None
+    cagr_minus_average_rate_pp: Optional[float] = Field(
+        default=None, description="Market CAGR minus the average declared rate, in percentage points"
+    )
+
+
+class RateLevelChart(BaseModel):
+    dates: List[str]
+    series: List[NormalizedSeries] = Field(description="values are the rate in % per year")
+
+
+class CompareCharts(BaseModel):
+    performance: PerformanceChart
+    bars: BarCharts
+    correlation_matrix: Optional[CorrelationResult] = None
+    rate_levels: Optional[RateLevelChart] = None
+
+
+class CompareResponse(BaseModel):
+    period: str
+    requested_frequency: str
+    comparison_frequency: str
+    window: ComparisonWindow
+    comparison_type: str = "market"
+    investments: List[CompareInvestmentResult]
+    rate_investments: List[RateInvestmentResult] = []
+    rate_vs_market: List[RateVsMarketRow] = []
+    charts: CompareCharts
+    warnings: List[str]
+    methodology: List[str]
+    retrieved_at: str
+    disclaimer: str
+    
+    # ---------- Step 8: standalone correlation ----------
+
+class CorrelationRequest(CompareRequest):
+    """Same inputs as /compare: 2 to 10 investments, a period and a frequency."""
+
+
+class CorrelationPair(BaseModel):
+    id_a: str
+    label_a: str
+    id_b: str
+    label_b: str
+    correlation: float = Field(description="-1 to +1")
+    direction: str = Field(description="positive (move together) or negative (move opposite)")
+    strength: str = Field(description="very weak, weak, moderate, strong or very strong")
+
+
+class CorrelationAnalysisResponse(BaseModel):
+    period: str
+    comparison_frequency: str
+    window: ComparisonWindow
+    correlation: CorrelationResult
+    pairs: List[CorrelationPair] = Field(description="Sorted from strongest to weakest")
+    warnings: List[str]
+    methodology: List[str]
+    retrieved_at: str
+    disclaimer: str
+    
+    # ---------- Step 12: rate-based analysis ----------
+
+class RateChange(BaseModel):
+    date: str
+    from_rate_pct: float
+    to_rate_pct: float
+
+
+class RateAnalysisResponse(BaseModel):
+    analysis_type: str = Field(default="rate_level", description="price_return or rate_level")
+    identifier: str
+    name: str
+    asset_type: AssetType
+    series_kind: SeriesKind
+    currency: Optional[str] = None
+    unit: str
+    source: str
+    native_frequency: DataFrequency
+    analysis_frequency: str
+    latest_rate_pct: float
+    latest_date: str
+    first_rate_pct: float
+    average_rate_pct: float = Field(description="Simple average of the monthly rate values in the window")
+    minimum_rate_pct: float
+    maximum_rate_pct: float
+    change_over_window_pp: float = Field(description="Last rate minus first rate, in percentage points")
+    number_of_rate_changes: int
+    rate_changes: List[RateChange] = Field(description="The most recent changes (at most 12)")
+    coverage: DataCoverage
+    methodology: List[str]
+    notes: List[str]
+    retrieved_at: str
+    disclaimer: str
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\services\__init__.py =====
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\services\analysis_service.py =====
+"""Single-investment analysis (Feature 4): return, risk and coverage metrics.
+
+Reuses load_series() for data and the tested functions in calculations/.
+"""
+import pandas as pd
+
+from app.modules.module2_market_analysis.calculations.drawdown import max_drawdown
+from app.modules.module2_market_analysis.calculations.returns import (
+    DAYS_PER_YEAR,
+    cagr,
+    get_periods_per_year,
+    periodic_returns,
+    total_return,
+)
+from app.modules.module2_market_analysis.calculations.risk_metrics import (
+    annualized_volatility,
+)
+from app.modules.module2_market_analysis.exceptions import (
+    InsufficientDataError,
+    UnsupportedAssetTypeError,
+)
+from app.modules.module2_market_analysis.schemas import (
+    AnalysisMetrics,
+    AnalysisResponse,
+    AssetType,
+    DataCoverage,
+    DataQuality,
+    SeriesKind,
+)
+from app.modules.module2_market_analysis.services.history_service import (
+    DISCLAIMER,
+    load_series,
+)
+from app.modules.module2_market_analysis.services.rate_analysis_service import (
+    analyze_rate_series,
+)
+from app.modules.module2_market_analysis.utils.date_utils import get_start_date
+
+PERIOD_UNIT = {"daily": "day", "weekly": "week", "monthly": "month"}
+# How late the first data point may be before we call the history "shorter"
+COVERAGE_TOLERANCE_DAYS = {"daily": 7, "weekly": 14, "monthly": 35}
+# CAGR needs roughly a year. A "1y" window is only ~364 days, so allow 0.9.
+MIN_YEARS_FOR_CAGR = 0.9
+
+
+def _pct(value: float) -> float:
+    return round(float(value) * 100, 2)
+
+
+def _periods_per_year(asset_type: AssetType, frequency: str) -> int:
+    # Crypto trades every day of the year, stocks about 252 days.
+    if asset_type == AssetType.CRYPTO and frequency == "daily":
+        return 365
+    return get_periods_per_year(frequency)
+
+
+def analyze_investment(
+    asset_type: AssetType, identifier: str, period: str = "1y", frequency: str = "daily"
+) -> AnalysisResponse:
+    loaded = load_series(asset_type, identifier, period, frequency)
+    meta = loaded.metadata
+
+    # Interest rates and yields are NOT prices. Return maths does not apply.
+    if meta.series_kind in (SeriesKind.INTEREST_RATE, SeriesKind.YIELD):
+        return analyze_rate_series(loaded)
+
+    s = loaded.series
+    freq = loaded.frequency
+    ppy = _periods_per_year(asset_type, freq)
+    unit = PERIOD_UNIT[freq]
+    notes = list(loaded.notes)
+
+    # ---- Core calculations (functions from calculations/) ----
+    tr = total_return(s)
+    cg = cagr(s, min_years=MIN_YEARS_FOR_CAGR)
+    if cg is None:
+        notes.append("CAGR is not shown because less than about 11 months of history is available.")
+
+    rets = periodic_returns(s)
+    try:
+        vol = annualized_volatility(rets, ppy)
+    except InsufficientDataError:
+        vol = None
+        notes.append("Volatility is not shown because there are too few data points.")
+
+    dd = max_drawdown(s)
+
+    metrics = AnalysisMetrics(
+        total_return_pct=_pct(tr),
+        cagr_pct=_pct(cg) if cg is not None else None,
+        annualized_volatility_pct=_pct(vol) if vol is not None else None,
+        max_drawdown_pct=_pct(dd["max_drawdown"]),
+        max_drawdown_peak_date=dd["peak_date"],
+        max_drawdown_trough_date=dd["trough_date"],
+        max_drawdown_recovery_date=dd["recovery_date"],
+        best_period_return_pct=_pct(rets.max()),
+        best_period_date=rets.idxmax().date().isoformat(),
+        worst_period_return_pct=_pct(rets.min()),
+        worst_period_date=rets.idxmin().date().isoformat(),
+        positive_periods_pct=round(float((rets > 0).mean() * 100), 1),
+        return_period_unit=unit,
+        periods_per_year_used=ppy,
+    )
+
+    # ---- Data coverage ----
+    requested_start = get_start_date(period)
+    first, last = s.index[0], s.index[-1]
+    history_years = round((last - first).days / DAYS_PER_YEAR, 2)
+    shorter = False
+    if requested_start is not None:
+        gap_days = (first - pd.Timestamp(requested_start)).days
+        shorter = gap_days > COVERAGE_TOLERANCE_DAYS[freq]
+    if shorter:
+        notes.append(
+            f"Only about {history_years} years of history are available, less than the "
+            f"requested {loaded.period}. Metrics cover the available history only, so "
+            "do not compare them directly with investments that have longer history."
+        )
+
+    coverage = DataCoverage(
+        requested_period=loaded.period,
+        requested_start_date=requested_start.isoformat() if requested_start else None,
+        first_data_date=first.date().isoformat(),
+        last_data_date=last.date().isoformat(),
+        history_years=history_years,
+        points_count=len(s),
+        shorter_than_requested=shorter,
+        data_quality=DataQuality(**loaded.quality),
+    )
+
+    # ---- Plain-English explanation of every formula used ----
+    methodology = [
+        f"Total return = last value / first value - 1, from {first.date()} to {last.date()}. "
+        "It uses the series values only. Income paid out separately (such as dividends) "
+        "is not added unless the notes say otherwise.",
+        "CAGR = (last / first) ^ (1 / years) - 1, where years = calendar days / 365.25. "
+        "It is the steady yearly rate that would give the same total return. It is not "
+        "shown for histories shorter than about 11 months.",
+        f"Periodic return = simple % change between consecutive {freq} values "
+        f"(one {unit} per step).",
+        f"Annualized volatility = sample standard deviation of {freq} returns x "
+        f"sqrt({ppy}). It assumes {ppy} periods per year for this frequency.",
+        "Maximum drawdown = the largest fall from a previous high to a later low. "
+        "A recovery date of null means the old high has not been regained.",
+        "All figures are historical. Past performance does not guarantee future results.",
+    ]
+
+    return AnalysisResponse(
+        identifier=meta.identifier,
+        name=meta.name,
+        asset_type=meta.asset_type,
+        series_kind=meta.series_kind,
+        currency=meta.currency,
+        unit=meta.unit,
+        source=meta.source,
+        native_frequency=meta.frequency,
+        analysis_frequency=freq,
+        first_value=round(float(s.iloc[0]), 4),
+        latest_value=round(loaded.latest_value, 4),
+        latest_date=loaded.latest_date.date().isoformat(),
+        metrics=metrics,
+        coverage=coverage,
+        methodology=methodology,
+        notes=notes,
+        retrieved_at=meta.retrieved_at,
+        disclaimer=DISCLAIMER,
+    )
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\services\comparison_service.py =====
+"""Compare several investments (Features 5, 6 and 7), including interest-rate series.
+
+Flow: validate -> choose common frequency -> load each series -> align on common
+dates -> metrics + chart data + correlation -> warnings.
+
+Market investments (prices / NAVs) get return and risk metrics. Rate series
+(PPF, EPF) get rate-level statistics, and administered schemes also get an
+illustrative accrual line. Rates are never fed into return, volatility or
+correlation formulas.
+"""
+from datetime import datetime, timezone
+from typing import Dict, List, Optional
+
+import numpy as np
+import pandas as pd
+
+from app.modules.module2_market_analysis.calculations.correlation import correlation_matrix
+from app.modules.module2_market_analysis.calculations.drawdown import max_drawdown
+from app.modules.module2_market_analysis.calculations.normalization import (
+    RESAMPLE_RULES,
+    align_series,
+    normalize_to_base,
+)
+from app.modules.module2_market_analysis.calculations.returns import (
+    DAYS_PER_YEAR,
+    cagr,
+    get_periods_per_year,
+    periodic_returns,
+    total_return,
+)
+from app.modules.module2_market_analysis.calculations.risk_metrics import annualized_volatility
+from app.modules.module2_market_analysis.catalog import CATEGORIES
+from app.modules.module2_market_analysis.exceptions import (
+    InsufficientDataError,
+    InvalidRequestError,
+    MarketDataError,
+    UnsupportedAssetTypeError,
+)
+from app.modules.module2_market_analysis.schemas import (
+    AssetType,
+    BarCharts,
+    BarPoint,
+    CategoryInfo,
+    CompareCharts,
+    CompareInvestmentRef,
+    CompareInvestmentResult,
+    CompareResponse,
+    ComparisonBasis,
+    ComparisonMetrics,
+    ComparisonWindow,
+    CorrelationResult,
+    DataFrequency,
+    NormalizedSeries,
+    PerformanceChart,
+    RateInvestmentResult,
+    RateLevelChart,
+    RateVsMarketRow,
+    SeriesKind,
+)
+from app.modules.module2_market_analysis.services.analysis_service import (
+    COVERAGE_TOLERANCE_DAYS,
+    MIN_YEARS_FOR_CAGR,
+)
+from app.modules.module2_market_analysis.services.history_service import (
+    DISCLAIMER,
+    FREQ_ORDER,
+    load_series,
+)
+from app.modules.module2_market_analysis.utils.date_utils import get_start_date
+
+# Asset types whose price excludes dividends / distributions
+DISTRIBUTING_TYPES = {
+    AssetType.STOCK, AssetType.ETF, AssetType.REIT, AssetType.INVIT, AssetType.INDEX,
+}
+# Administered savings schemes where "100 growing at the declared rate" is meaningful
+ACCRUAL_TYPES = {AssetType.PPF, AssetType.EPF}
+
+
+def _pct(value: float) -> float:
+    return round(float(value) * 100, 2)
+
+
+def _category(asset_type: AssetType) -> Optional[CategoryInfo]:
+    return next((c for c in CATEGORIES if c.id == asset_type), None)
+
+
+def is_rate_ref(ref: CompareInvestmentRef) -> bool:
+    cat = _category(ref.asset_type)
+    return cat is not None and cat.comparison_basis == ComparisonBasis.RATE_LEVEL
+
+
+def _validate_selection(refs: List[CompareInvestmentRef]) -> None:
+    seen = set()
+    for ref in refs:
+        key = (ref.asset_type, ref.symbol.strip().upper())
+        if key in seen:
+            raise InvalidRequestError(
+                f"'{ref.symbol.strip()}' ({ref.asset_type.value}) was selected more than once."
+            )
+        seen.add(key)
+
+        cat = _category(ref.asset_type)
+        if cat is None or not cat.comparison_supported or not cat.historical_data_supported:
+            reason = cat.notes if cat and cat.notes else "no data source is available."
+            raise UnsupportedAssetTypeError(
+                f"'{ref.asset_type.value}' cannot be compared: {reason}"
+            )
+
+
+def _metrics(prices: pd.Series, periods_per_year: int) -> ComparisonMetrics:
+    tr = total_return(prices)
+    cg = cagr(prices, min_years=MIN_YEARS_FOR_CAGR)
+    rets = periodic_returns(prices)
+    try:
+        vol: Optional[float] = annualized_volatility(rets, periods_per_year)
+    except InsufficientDataError:
+        vol = None
+    dd = max_drawdown(prices)
+    return ComparisonMetrics(
+        total_return_pct=_pct(tr),
+        cagr_pct=_pct(cg) if cg is not None else None,
+        annualized_volatility_pct=_pct(vol) if vol is not None else None,
+        max_drawdown_pct=_pct(dd["max_drawdown"]),
+        max_drawdown_peak_date=dd["peak_date"],
+        max_drawdown_trough_date=dd["trough_date"],
+        max_drawdown_recovery_date=dd["recovery_date"],
+    )
+
+
+def _accrual(rates: pd.Series) -> pd.Series:
+    """Illustration: 100 growing at the declared rate.
+
+    Each step grows by (1 + rate) ** (days / 365.25), using the rate in force in
+    that month. Real PPF/EPF interest is credited once a year and depends on
+    deposit timing, so this is an illustration, not an account statement.
+    """
+    days = pd.Series(rates.index, index=rates.index).diff().dt.days.fillna(0).to_numpy()
+    factors = (1 + rates.to_numpy(dtype=float) / 100.0) ** (days / DAYS_PER_YEAR)
+    return pd.Series(100.0 * np.cumprod(factors), index=rates.index)
+
+
+def _rate_result(
+    inv_id: str, loaded, rates: pd.Series, accrual: Optional[pd.Series]
+) -> RateInvestmentResult:
+    meta = loaded.metadata
+    changed = (rates - rates.shift(1)).abs() > 1e-9  # the first value compares with NaN: False
+    return RateInvestmentResult(
+        id=inv_id,
+        identifier=meta.identifier,
+        name=meta.name,
+        asset_type=meta.asset_type,
+        series_kind=meta.series_kind,
+        currency=meta.currency,
+        unit=meta.unit,
+        source=meta.source,
+        native_frequency=meta.frequency,
+        history_start=loaded.series.index[0].date().isoformat(),
+        history_end=loaded.series.index[-1].date().isoformat(),
+        first_rate_pct=round(float(rates.iloc[0]), 2),
+        latest_rate_pct=round(float(rates.iloc[-1]), 2),
+        average_rate_pct=round(float(rates.mean()), 2),
+        minimum_rate_pct=round(float(rates.min()), 2),
+        maximum_rate_pct=round(float(rates.max()), 2),
+        change_over_window_pp=round(float(rates.iloc[-1] - rates.iloc[0]), 2),
+        number_of_rate_changes=int(changed.sum()),
+        accrual_total_return_pct=_pct(accrual.iloc[-1] / 100 - 1) if accrual is not None else None,
+    )
+
+
+def compare_investments(
+    refs: List[CompareInvestmentRef], period: str = "5y", frequency: str = "monthly"
+) -> CompareResponse:
+    # ---- 1. Validate inputs ----
+    freq_req = (frequency or "").strip().lower()
+    if freq_req not in RESAMPLE_RULES:
+        raise InvalidRequestError(
+            f"Unsupported frequency '{frequency}'. Allowed: {', '.join(RESAMPLE_RULES)}."
+        )
+    requested_start = get_start_date(period)  # also validates the period
+    period_key = period.strip().lower()
+    _validate_selection(refs)
+
+    warnings: List[str] = []
+
+    # ---- 2. Choose one common frequency (never finer than the coarsest data) ----
+    def native_order(ref: CompareInvestmentRef) -> int:
+        cat = _category(ref.asset_type)
+        if cat.data_frequency == DataFrequency.PERIODIC:
+            return FREQ_ORDER["monthly"]  # rate series are served as monthly step lines
+        return FREQ_ORDER.get(cat.data_frequency.value, 1)
+
+    coarsest = max(native_order(r) for r in refs)
+    effective_order = max(FREQ_ORDER[freq_req], coarsest)
+    effective = next(name for name, order in FREQ_ORDER.items() if order == effective_order)
+    if effective != freq_req:
+        slow = [r.symbol.strip() for r in refs if native_order(r) == effective_order]
+        warnings.append(
+            f"You asked for {freq_req} comparison, but {', '.join(slow)} only has "
+            f"{effective} data. All investments were converted to {effective} so they "
+            "can be compared fairly."
+        )
+
+    # ---- 3. Load every series (same function /history and /analyze use) ----
+    loaded_map = {}
+    rate_ids = set()
+    for ref in refs:
+        symbol = ref.symbol.strip()
+        inv_id = f"{ref.asset_type.value}:{symbol}"
+        try:
+            loaded_map[inv_id] = load_series(ref.asset_type, symbol, period_key, effective)
+        except MarketDataError as exc:
+            exc.message = f"{symbol} ({ref.asset_type.value}): {exc.message}"
+            raise
+        if is_rate_ref(ref):
+            rate_ids.add(inv_id)
+
+    # ---- 4. Align on common dates ----
+    try:
+        df = align_series({k: v.series for k, v in loaded_map.items()}, effective)
+    except InsufficientDataError:
+        ranges = "; ".join(
+            f"{k}: {v.series.index[0].date()} to {v.series.index[-1].date()}"
+            for k, v in loaded_map.items()
+        )
+        raise InsufficientDataError(
+            "The selected investments do not have enough overlapping dates to be "
+            f"compared. Their data ranges are: {ranges}."
+        )
+
+    # align_series labels the last monthly/weekly point with the period-end date
+    # (e.g. 30 Nov), which can be a FUTURE date. Use the real last data date.
+    last_real = min(v.latest_date for v in loaded_map.values())
+    if df.index[-1] > last_real:
+        labels = df.index.tolist()
+        labels[-1] = last_real
+        df.index = pd.DatetimeIndex(labels)
+
+    start_ts, end_ts = df.index[0], df.index[-1]
+    tolerance = COVERAGE_TOLERANCE_DAYS[effective]
+
+    # Warn when an investment with older data ends the window early
+    latest_dates = {k: v.latest_date for k, v in loaded_map.items()}
+    ends_early = min(latest_dates, key=latest_dates.get)
+    if (max(latest_dates.values()) - end_ts).days > 7:
+        warnings.append(
+            f"The comparison window ends on {end_ts.date()} because {ends_early} only has "
+            f"data up to {latest_dates[ends_early].date()}. Newer data of the other "
+            "investments is not used."
+        )
+
+    history_years = round((end_ts - start_ts).days / DAYS_PER_YEAR, 2)
+    shorter = (
+        requested_start is not None
+        and (start_ts - pd.Timestamp(requested_start)).days > tolerance
+    )
+    starts = {k: v.series.index[0] for k, v in loaded_map.items()}
+    latest_id = max(starts, key=starts.get)
+    limited_by = (
+        latest_id if (starts[latest_id] - min(starts.values())).days > tolerance else None
+    )
+    if limited_by:
+        warnings.append(
+            f"The comparison window starts on {start_ts.date()} because {limited_by} only "
+            f"has history from {starts[limited_by].date()}. Older history of the other "
+            "investments is not used, so every investment is measured over the same dates."
+        )
+    elif shorter:
+        warnings.append(
+            f"Only about {history_years} years of overlapping history are available, "
+            f"less than the requested {period_key}."
+        )
+    if len(df) < 12:
+        warnings.append(
+            f"Only {len(df)} aligned data points are available. Metrics based on so few "
+            "points are not reliable."
+        )
+
+    # ---- 5. Metrics on the common window ----
+    market_refs = [r for r in refs if not is_rate_ref(r)]
+    all_crypto = bool(market_refs) and all(r.asset_type == AssetType.CRYPTO for r in market_refs)
+    ppy = 365 if (effective == "daily" and all_crypto) else get_periods_per_year(effective)
+
+    market_results: List[CompareInvestmentResult] = []
+    rate_results: List[RateInvestmentResult] = []
+    accruals: Dict[str, pd.Series] = {}
+    for inv_id, loaded in loaded_map.items():
+        meta = loaded.metadata
+        column = df[inv_id]
+        if inv_id in rate_ids:
+            accrual = _accrual(column) if meta.asset_type in ACCRUAL_TYPES else None
+            if accrual is not None:
+                accruals[inv_id] = accrual
+            rate_results.append(_rate_result(inv_id, loaded, column, accrual))
+        else:
+            market_results.append(
+                CompareInvestmentResult(
+                    id=inv_id,
+                    identifier=meta.identifier,
+                    name=meta.name,
+                    asset_type=meta.asset_type,
+                    series_kind=meta.series_kind,
+                    currency=meta.currency,
+                    unit=meta.unit,
+                    source=meta.source,
+                    native_frequency=meta.frequency,
+                    history_start=loaded.series.index[0].date().isoformat(),
+                    history_end=loaded.series.index[-1].date().isoformat(),
+                    first_value=round(float(column.iloc[0]), 4),
+                    last_value=round(float(column.iloc[-1]), 4),
+                    metrics=_metrics(column, ppy),
+                )
+            )
+
+    # ---- 6. Chart data for Flutter ----
+    dates = [d.date().isoformat() for d in df.index]
+    names = {r.id: r.name for r in market_results}
+
+    performance_series = [
+        NormalizedSeries(
+            id=r.id,
+            label=r.name,
+            values=[round(float(v), 2) for v in normalize_to_base(df[r.id]).tolist()],
+        )
+        for r in market_results
+    ]
+    for rate in rate_results:
+        if rate.id in accruals:
+            performance_series.append(
+                NormalizedSeries(
+                    id=rate.id,
+                    label=f"{rate.name} (illustration: 100 growing at the declared rate)",
+                    values=[round(float(v), 2) for v in accruals[rate.id].tolist()],
+                )
+            )
+    performance = PerformanceChart(
+        base_value=100.0,
+        dates=dates if performance_series else [],
+        series=performance_series,
+    )
+    bars = BarCharts(
+        total_return_pct=[
+            BarPoint(id=r.id, label=r.name, value=r.metrics.total_return_pct)
+            for r in market_results
+        ],
+        annualized_volatility_pct=[
+            BarPoint(id=r.id, label=r.name, value=r.metrics.annualized_volatility_pct)
+            for r in market_results
+        ],
+        max_drawdown_pct=[
+            BarPoint(id=r.id, label=r.name, value=r.metrics.max_drawdown_pct)
+            for r in market_results
+        ],
+    )
+    rate_levels: Optional[RateLevelChart] = None
+    if rate_results:
+        rate_levels = RateLevelChart(
+            dates=dates,
+            series=[
+                NormalizedSeries(
+                    id=r.id,
+                    label=r.name,
+                    values=[round(float(v), 2) for v in df[r.id].tolist()],
+                )
+                for r in rate_results
+            ],
+        )
+
+    # ---- 7. Rate vs market table ----
+    rate_vs_market = [
+        RateVsMarketRow(
+            market_id=m.id,
+            market_label=m.name,
+            rate_id=r.id,
+            rate_label=r.name,
+            market_total_return_pct=m.metrics.total_return_pct,
+            market_cagr_pct=m.metrics.cagr_pct,
+            rate_average_pct=r.average_rate_pct,
+            rate_accrual_total_return_pct=r.accrual_total_return_pct,
+            cagr_minus_average_rate_pp=(
+                round(m.metrics.cagr_pct - r.average_rate_pct, 2)
+                if m.metrics.cagr_pct is not None
+                else None
+            ),
+        )
+        for m in market_results
+        for r in rate_results
+    ]
+
+    # ---- 8. Correlation of periodic RETURNS (market investments only) ----
+    corr_result: Optional[CorrelationResult] = None
+    market_columns = [r.id for r in market_results]
+    if len(market_columns) >= 2:
+        returns_df = df[market_columns].pct_change().dropna(how="any")
+        try:
+            corr, n_obs = correlation_matrix(returns_df, min_overlap=12)
+            corr_result = CorrelationResult(
+                ids=list(corr.columns),
+                labels=[names[c] for c in corr.columns],
+                matrix=[
+                    [None if pd.isna(v) else round(float(v), 3) for v in row]
+                    for row in corr.values.tolist()
+                ],
+                observations=n_obs,
+                return_frequency=effective,
+            )
+            if n_obs < 30:
+                warnings.append(
+                    f"Correlation is based on only {n_obs} return observations and may be "
+                    "unreliable. Use a longer period or a finer frequency for more observations."
+                )
+        except InsufficientDataError as exc:
+            warnings.append(f"Correlation was not calculated: {exc.message}")
+    elif rate_results:
+        warnings.append(
+            "Correlation is calculated only between market investments, so it is not shown "
+            "for this selection."
+        )
+
+    # ---- 9. Honest warnings about what is being compared ----
+    currencies = {(loaded.metadata.currency or "unknown") for loaded in loaded_map.values()}
+    if len(currencies) > 1:
+        warnings.append(
+            f"These investments use different currencies ({', '.join(sorted(currencies))}). "
+            "Each return is calculated in its own currency and is NOT adjusted for "
+            "exchange-rate changes."
+        )
+    kinds = {r.series_kind for r in market_results}
+    if len(kinds) > 1:
+        warnings.append(
+            "This comparison mixes different kinds of series ("
+            + ", ".join(sorted(k.value.replace("_", " ") for k in kinds))
+            + "). Raw values are not comparable, so only percentage returns are compared."
+        )
+    if SeriesKind.NAV in kinds and any(r.asset_type in DISTRIBUTING_TYPES for r in market_results):
+        warnings.append(
+            "Stock prices and price indices exclude dividends, while Growth-option fund "
+            "NAVs include reinvested income. ETFs vary: some keep dividends inside their "
+            "price, others pay them out. The fund can look slightly better than a "
+            "like-for-like total-return comparison against a stock or index."
+        )
+    if SeriesKind.COMMODITY_PRICE in kinds and len(kinds) > 1:
+        warnings.append(
+            "Commodity prices are monthly averages, while stocks and funds use the last "
+            "value of each month. Month-to-month returns are therefore not measured at "
+            "exactly the same moments, which can understate short-term correlation."
+        )
+    if rate_results:
+        warnings.append(
+            "Interest-rate series (such as PPF and EPF) are declared rates, not market "
+            "prices. They carry no market price risk, so volatility, drawdown and "
+            "correlation are not calculated for them. A declared rate and a market return "
+            "are not equivalent: market returns can be negative and are not guaranteed."
+        )
+        if accruals:
+            warnings.append(
+                "The rate lines on the performance chart are an illustration of 100 growing "
+                "at the declared rate. Real PPF/EPF interest is credited once a year and "
+                "depends on when money was deposited."
+            )
+    if effective == "monthly":
+        warnings.append(
+            "Monthly points use the last available value in each month. The final point "
+            "may cover a partial month."
+        )
+
+    methodology = [
+        f"Dates: each investment is converted to {effective} frequency, and only dates "
+        f"where every investment has a value are kept ({len(df)} dates, "
+        f"{start_ts.date()} to {end_ts.date()}). Nothing is filled in or estimated.",
+    ]
+    if market_results:
+        methodology += [
+            "Normalized performance = value / first value x 100. Every line starts at 100, "
+            "so 130 means +30% since the start of the window. Raw prices are never compared "
+            "because their scales differ.",
+            "Total return, CAGR, volatility and maximum drawdown use the same formulas as "
+            "/analyze, calculated over the common window.",
+            f"Volatility = sample standard deviation of {effective} returns x sqrt({ppy}).",
+            f"Correlation = Pearson correlation of {effective} percentage returns (not "
+            "prices). It measures historical co-movement only. It does not show causation "
+            "and does not guarantee future diversification.",
+        ]
+    if rate_results:
+        methodology += [
+            "Rate series: latest, average, minimum and maximum are taken from the rate "
+            "values in the common window. The average counts each period equally.",
+            "Where shown, the illustration line grows 100 by (1 + declared rate) ^ (days / "
+            "365.25) for each step, using the rate in force in that month.",
+        ]
+        if market_results:
+            methodology.append(
+                "rate_vs_market compares each market investment's CAGR with the average "
+                "declared rate over the same window. The difference is in percentage points."
+            )
+    methodology.append("All figures are historical. Past performance does not guarantee future results.")
+
+    comparison_type = "mixed" if (market_results and rate_results) else (
+        "rate" if rate_results else "market"
+    )
+
+    return CompareResponse(
+        period=period_key,
+        requested_frequency=freq_req,
+        comparison_frequency=effective,
+        window=ComparisonWindow(
+            requested_period=period_key,
+            requested_start_date=requested_start.isoformat() if requested_start else None,
+            start_date=start_ts.date().isoformat(),
+            end_date=end_ts.date().isoformat(),
+            aligned_points=len(df),
+            history_years=history_years,
+            shorter_than_requested=shorter,
+            limited_by=limited_by,
+        ),
+        comparison_type=comparison_type,
+        investments=market_results,
+        rate_investments=rate_results,
+        rate_vs_market=rate_vs_market,
+        charts=CompareCharts(
+            performance=performance,
+            bars=bars,
+            correlation_matrix=corr_result,
+            rate_levels=rate_levels,
+        ),
+        warnings=warnings,
+        methodology=methodology,
+        retrieved_at=datetime.now(timezone.utc).isoformat(),
+        disclaimer=DISCLAIMER,
+    )
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\services\correlation_service.py =====
+"""Correlation analysis (Feature 6).
+
+A thin wrapper over compare_investments(): the dates are fetched, cleaned and
+aligned in exactly one place, so /compare and /correlation can never disagree.
+"""
+from itertools import combinations
+from typing import List
+
+from app.modules.module2_market_analysis.exceptions import (
+    InsufficientDataError,
+    InvalidRequestError,
+)
+from app.modules.module2_market_analysis.schemas import (
+    CompareInvestmentRef,
+    CorrelationAnalysisResponse,
+    CorrelationPair,
+)
+from app.modules.module2_market_analysis.services.comparison_service import (
+    compare_investments,
+    is_rate_ref,
+)
+from app.modules.module2_market_analysis.services.history_service import DISCLAIMER
+
+MIN_OBSERVATIONS = 12  # same threshold used inside the comparison
+
+
+def describe_strength(value: float) -> str:
+    size = abs(value)
+    if size >= 0.8:
+        return "very strong"
+    if size >= 0.6:
+        return "strong"
+    if size >= 0.4:
+        return "moderate"
+    if size >= 0.2:
+        return "weak"
+    return "very weak"
+
+
+def correlate_investments(
+    refs: List[CompareInvestmentRef], period: str = "5y", frequency: str = "monthly"
+) -> CorrelationAnalysisResponse:
+    if any(is_rate_ref(r) for r in refs):
+        raise InvalidRequestError(
+            "Correlation applies to price-based investments only. Remove rate-based "
+            "series such as PPF or EPF."
+        )
+    comp = compare_investments(refs, period, frequency)
+    corr = comp.charts.correlation_matrix
+    window = comp.window
+
+    if corr is None:
+        raise InsufficientDataError(
+            f"Correlation needs at least {MIN_OBSERVATIONS} overlapping return observations, "
+            f"but the selected investments only have {max(window.aligned_points - 1, 0)} "
+            f"({window.start_date} to {window.end_date} at {comp.comparison_frequency} "
+            "frequency). Try a longer period, a finer frequency, or investments with "
+            "longer history."
+        )
+
+    pairs: List[CorrelationPair] = []
+    skipped: List[str] = []
+    for i, j in combinations(range(len(corr.ids)), 2):
+        value = corr.matrix[i][j]
+        if value is None:
+            skipped.append(f"{corr.labels[i]} / {corr.labels[j]}")
+            continue
+        pairs.append(
+            CorrelationPair(
+                id_a=corr.ids[i],
+                label_a=corr.labels[i],
+                id_b=corr.ids[j],
+                label_b=corr.labels[j],
+                correlation=value,
+                direction="positive" if value >= 0 else "negative",
+                strength=describe_strength(value),
+            )
+        )
+    pairs.sort(key=lambda p: abs(p.correlation), reverse=True)
+
+    warnings = list(comp.warnings)
+    if skipped:
+        warnings.append(
+            "Correlation could not be calculated for: " + "; ".join(skipped) +
+            " (one of the series did not change over the period)."
+        )
+
+    freq = comp.comparison_frequency
+    methodology = [
+        f"Dates: each investment is converted to {freq} frequency and only dates where "
+        f"every investment has a value are kept ({window.aligned_points} dates, "
+        f"{window.start_date} to {window.end_date}), giving {corr.observations} {freq} "
+        "return observations. Nothing is filled in or estimated.",
+        f"Correlation = Pearson correlation of {freq} percentage returns (not prices). "
+        "It runs from -1 (move in opposite directions) through 0 (no linear "
+        "relationship) to +1 (move together).",
+        "Strength labels use the absolute value: below 0.2 very weak, 0.2 to 0.4 weak, "
+        "0.4 to 0.6 moderate, 0.6 to 0.8 strong, 0.8 or more very strong.",
+        "Correlation measures historical co-movement only. It does not show causation, "
+        "and relationships change over time, so it does not guarantee future "
+        "diversification.",
+        "The result depends on the period and frequency chosen. Daily, weekly and "
+        "monthly correlations of the same investments can differ.",
+    ]
+
+    return CorrelationAnalysisResponse(
+        period=comp.period,
+        comparison_frequency=freq,
+        window=window,
+        correlation=corr,
+        pairs=pairs,
+        warnings=warnings,
+        methodology=methodology,
+        retrieved_at=comp.retrieved_at,
+        disclaimer=DISCLAIMER,
+    )
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\services\history_service.py =====
+"""Fetch + clean + resample one investment's history.
+
+`load_series` is reused by /analyze and /compare in later steps.
+"""
+from dataclasses import dataclass, field
+from typing import Dict, List
+
+import pandas as pd
+
+from app.modules.module2_market_analysis.calculations.normalization import RESAMPLE_RULES
+from app.modules.module2_market_analysis.exceptions import (
+    DataUnavailableError,
+    InsufficientDataError,
+    InvalidRequestError,
+)
+from app.modules.module2_market_analysis.providers.base import SeriesMetadata
+from app.modules.module2_market_analysis.schemas import (
+    AssetType,
+    DataQuality,
+    HistoryPoint,
+    HistoryResponse,
+    SeriesKind,
+)
+from app.modules.module2_market_analysis.services.registry import require_provider
+from app.modules.module2_market_analysis.utils.data_checks import (
+    describe_suspects,
+    find_suspect_points,
+)
+from app.modules.module2_market_analysis.utils.date_utils import clean_series, get_start_date
+
+DISCLAIMER = (
+    "Educational analysis based on historical data. Past performance does not "
+    "guarantee future results. This is not investment advice."
+)
+
+# Finer frequency = smaller number. You cannot create daily data from monthly data.
+FREQ_ORDER = {"daily": 1, "weekly": 2, "monthly": 3}
+
+
+@dataclass
+class LoadedSeries:
+    metadata: SeriesMetadata
+    series: pd.Series            # at the requested frequency
+    latest_value: float          # most recent REAL data point (not resampled)
+    latest_date: pd.Timestamp
+    quality: Dict[str, int]
+    notes: List[str] = field(default_factory=list)
+    period: str = "1y"
+    frequency: str = "daily"
+
+
+def load_series(
+    asset_type: AssetType, identifier: str, period: str = "1y", frequency: str = "daily"
+) -> LoadedSeries:
+    freq = (frequency or "").strip().lower()
+    if freq not in RESAMPLE_RULES:
+        raise InvalidRequestError(
+            f"Unsupported frequency '{frequency}'. Allowed: {', '.join(RESAMPLE_RULES)}."
+        )
+    identifier = (identifier or "").strip()
+    if not identifier:
+        raise InvalidRequestError("An investment identifier (symbol or code) is required.")
+
+    start = get_start_date(period)
+    provider = require_provider(asset_type)
+    hist = provider.get_history(identifier, start=start)
+    meta = hist.metadata
+
+    native = meta.frequency.value
+    if native in FREQ_ORDER and FREQ_ORDER[freq] < FREQ_ORDER[native]:
+        raise InvalidRequestError(
+            f"This investment only has {native} data, so '{freq}' is not possible. "
+            f"Use '{native}' or a coarser frequency."
+        )
+
+    # Interest rates / yields may legitimately be zero or negative; prices may not.
+    allow_non_positive = meta.series_kind in (SeriesKind.INTEREST_RATE, SeriesKind.YIELD)
+    clean, quality = clean_series(hist.data, allow_non_positive=allow_non_positive)
+
+    if start is not None:
+        clean = clean[clean.index >= pd.Timestamp(start)]
+    if clean.empty:
+        raise DataUnavailableError("No data is available for this investment in the selected period.")
+    if len(clean) < 2:
+        raise InsufficientDataError("Fewer than 2 data points are available for this period.")
+
+    latest_value = float(clean.iloc[-1])
+    latest_date = clean.index[-1]
+    notes = list(meta.notes)
+    if native == "daily" and meta.series_kind in (SeriesKind.MARKET_PRICE, SeriesKind.NAV):
+        suspects = find_suspect_points(clean)
+        if suspects:
+            notes.append(describe_suspects(suspects))
+    series = clean
+
+    rule = RESAMPLE_RULES[freq]
+    if rule is not None and native != freq:
+        resampled = clean.resample(rule).last().dropna()
+        # Do not label the last (possibly incomplete) period with a future date
+        if len(resampled) and resampled.index[-1] > latest_date:
+            labels = resampled.index.tolist()
+            labels[-1] = latest_date
+            resampled.index = pd.DatetimeIndex(labels)
+        series = resampled
+        notes.append(
+            f"Converted from {native} to {freq} using the last available value in each period."
+        )
+        if len(series) < 2:
+            raise InsufficientDataError(
+                f"Only {len(series)} {freq} data point(s) in this period. Try a longer period or a finer frequency."
+            )
+
+    return LoadedSeries(
+        metadata=meta,
+        series=series,
+        latest_value=latest_value,
+        latest_date=latest_date,
+        quality=quality,
+        notes=notes,
+        period=period.strip().lower(),
+        frequency=freq,
+    )
+
+
+def get_history_response(
+    asset_type: AssetType, identifier: str, period: str = "1y", frequency: str = "daily"
+) -> HistoryResponse:
+    loaded = load_series(asset_type, identifier, period, frequency)
+    m = loaded.metadata
+    s = loaded.series
+    return HistoryResponse(
+        identifier=m.identifier,
+        name=m.name,
+        asset_type=m.asset_type,
+        series_kind=m.series_kind,
+        currency=m.currency,
+        unit=m.unit,
+        source=m.source,
+        native_frequency=m.frequency,
+        returned_frequency=loaded.frequency,
+        period=loaded.period,
+        start_date=s.index[0].date().isoformat(),
+        end_date=s.index[-1].date().isoformat(),
+        first_value=round(float(s.iloc[0]), 4),
+        latest_value=round(loaded.latest_value, 4),
+        latest_date=loaded.latest_date.date().isoformat(),
+        points_count=len(s),
+        data_quality=DataQuality(**loaded.quality),
+        notes=loaded.notes,
+        retrieved_at=m.retrieved_at,
+        data=[
+            HistoryPoint(date=idx.date().isoformat(), value=round(float(v), 4))
+            for idx, v in s.items()
+        ],
+        disclaimer=DISCLAIMER,
+    )
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\services\rate_analysis_service.py =====
+"""Analysis of interest-rate / yield series (PPF, EPF, ...).
+
+Rates are not prices, so none of the return, volatility or drawdown formulas
+are applied. We describe the rate level and how it changed instead.
+"""
+import pandas as pd
+
+from app.modules.module2_market_analysis.calculations.returns import DAYS_PER_YEAR
+from app.modules.module2_market_analysis.schemas import (
+    DataCoverage,
+    DataQuality,
+    RateAnalysisResponse,
+    RateChange,
+)
+from app.modules.module2_market_analysis.services.history_service import (
+    DISCLAIMER,
+    LoadedSeries,
+)
+from app.modules.module2_market_analysis.utils.date_utils import get_start_date
+
+TOLERANCE_DAYS = {"daily": 7, "weekly": 14, "monthly": 35}
+
+
+def analyze_rate_series(loaded: LoadedSeries) -> RateAnalysisResponse:
+    meta = loaded.metadata
+    s = loaded.series
+    freq = loaded.frequency
+    notes = list(loaded.notes)
+
+    previous = s.shift(1)
+    changed = s[(s - previous).abs() > 1e-9]
+    changes = [
+        RateChange(
+            date=idx.date().isoformat(),
+            from_rate_pct=round(float(previous.loc[idx]), 2),
+            to_rate_pct=round(float(s.loc[idx]), 2),
+        )
+        for idx in changed.index
+    ]
+
+    requested_start = get_start_date(loaded.period)
+    first, last = s.index[0], s.index[-1]
+    history_years = round((last - first).days / DAYS_PER_YEAR, 2)
+    shorter = (
+        requested_start is not None
+        and (first - pd.Timestamp(requested_start)).days > TOLERANCE_DAYS[freq]
+    )
+    if shorter:
+        notes.append(
+            f"Rate data starts on {first.date()}, later than the requested period "
+            f"({loaded.period}). Figures cover the available history only."
+        )
+
+    coverage = DataCoverage(
+        requested_period=loaded.period,
+        requested_start_date=requested_start.isoformat() if requested_start else None,
+        first_data_date=first.date().isoformat(),
+        last_data_date=last.date().isoformat(),
+        history_years=history_years,
+        points_count=len(s),
+        shorter_than_requested=shorter,
+        data_quality=DataQuality(**loaded.quality),
+    )
+
+    methodology = [
+        "This is an interest-rate series (percent per year) that is declared or published, "
+        "not a traded price. Total return, CAGR, volatility and maximum drawdown are "
+        "therefore NOT calculated.",
+        f"Average rate = simple average of the {freq} rate values in the window "
+        f"({len(s)} values from {first.date()} to {last.date()}). Each period counts equally.",
+        "A rate change is a period whose value differs from the previous period. Change "
+        "over the window = last rate minus first rate, in percentage points (pp).",
+        "A declared rate is not the same as a market return. Market investments can lose "
+        "value, while these rates are set by the issuer or the government.",
+    ]
+
+    return RateAnalysisResponse(
+        identifier=meta.identifier,
+        name=meta.name,
+        asset_type=meta.asset_type,
+        series_kind=meta.series_kind,
+        currency=meta.currency,
+        unit=meta.unit,
+        source=meta.source,
+        native_frequency=meta.frequency,
+        analysis_frequency=freq,
+        latest_rate_pct=round(float(s.iloc[-1]), 2),
+        latest_date=last.date().isoformat(),
+        first_rate_pct=round(float(s.iloc[0]), 2),
+        average_rate_pct=round(float(s.mean()), 2),
+        minimum_rate_pct=round(float(s.min()), 2),
+        maximum_rate_pct=round(float(s.max()), 2),
+        change_over_window_pp=round(float(s.iloc[-1] - s.iloc[0]), 2),
+        number_of_rate_changes=len(changes),
+        rate_changes=changes[-12:],
+        coverage=coverage,
+        methodology=methodology,
+        notes=notes,
+        retrieved_at=meta.retrieved_at,
+        disclaimer=DISCLAIMER,
+    )
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\services\registry.py =====
+"""Maps each asset type to the provider that serves it.
+
+To add a new data source later: build the provider, then add one
+register_provider(...) line at the bottom of this file.
+"""
+from typing import Dict, List, Optional
+
+from app.modules.module2_market_analysis.catalog import CATEGORIES
+from app.modules.module2_market_analysis.exceptions import UnsupportedAssetTypeError
+from app.modules.module2_market_analysis.providers.base import BaseProvider
+from app.modules.module2_market_analysis.providers.mutual_fund_provider import MutualFundProvider
+from app.modules.module2_market_analysis.providers.commodity_provider import (
+    CommodityProvider,
+    GoldProvider,
+    SilverProvider,
+)
+from app.modules.module2_market_analysis.providers.crypto_provider import CryptoProvider
+from app.modules.module2_market_analysis.providers.etf_provider import EtfProvider
+from app.modules.module2_market_analysis.providers.fixed_income_provider import EpfProvider, PpfProvider
+from app.modules.module2_market_analysis.providers.forex_provider import ForexProvider
+from app.modules.module2_market_analysis.providers.index_provider import IndexProvider
+from app.modules.module2_market_analysis.providers.stock_provider import StockProvider
+from app.modules.module2_market_analysis.providers.trust_provider import InvitProvider, ReitProvider
+from app.modules.module2_market_analysis.schemas import AssetType
+
+_PROVIDERS: Dict[AssetType, BaseProvider] = {}
+
+
+def register_provider(provider: BaseProvider) -> None:
+    for asset_type in provider.asset_types:
+        _PROVIDERS[asset_type] = provider
+
+
+def get_provider(asset_type: AssetType) -> Optional[BaseProvider]:
+    return _PROVIDERS.get(asset_type)
+
+
+def is_available(asset_type: AssetType) -> bool:
+    return asset_type in _PROVIDERS
+
+
+def unique_providers() -> List[BaseProvider]:
+    seen, result = set(), []
+    for provider in _PROVIDERS.values():
+        if id(provider) not in seen:
+            seen.add(id(provider))
+            result.append(provider)
+    return result
+
+
+def require_provider(asset_type: AssetType) -> BaseProvider:
+    """Return the provider, or raise a clear error if there isn't one yet."""
+    provider = get_provider(asset_type)
+    if provider is not None:
+        return provider
+
+    category = next((c for c in CATEGORIES if c.id == asset_type), None)
+    if category is not None and not category.historical_data_supported:
+        raise UnsupportedAssetTypeError(
+            f"'{asset_type.value}' is not supported: {category.notes} "
+            "No data is shown rather than estimated data."
+        )
+    raise UnsupportedAssetTypeError(
+        f"Asset type '{asset_type.value}' is defined but its data provider is "
+        "not implemented yet. Call GET /categories to see which types are available."
+    )
+
+
+# ---- Register providers here ----
+register_provider(StockProvider())
+register_provider(MutualFundProvider())
+register_provider(EtfProvider())
+register_provider(IndexProvider())
+register_provider(ForexProvider())
+register_provider(GoldProvider())
+register_provider(SilverProvider())
+register_provider(CommodityProvider())
+register_provider(CryptoProvider())
+register_provider(ReitProvider())
+register_provider(InvitProvider())
+register_provider(PpfProvider())
+register_provider(EpfProvider())
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\services\search_service.py =====
+from typing import List, Optional
+
+from app.modules.module2_market_analysis.exceptions import (
+    InvalidRequestError,
+    MarketDataError,
+    UnsupportedAssetTypeError,
+)
+from app.modules.module2_market_analysis.providers.base import InstrumentInfo
+from app.modules.module2_market_analysis.schemas import AssetType
+from app.modules.module2_market_analysis.services.registry import (
+    require_provider,
+    unique_providers,
+)
+
+
+def search_investments(
+    query: str, asset_type: Optional[AssetType], limit: int = 10
+) -> List[InstrumentInfo]:
+    query = (query or "").strip()
+    if not query:
+        raise InvalidRequestError("Search query must not be empty.")
+
+    if asset_type is not None:
+        return require_provider(asset_type).search(query, limit)
+
+    # No asset_type given: search every available provider
+    providers = unique_providers()
+    if not providers:
+        raise UnsupportedAssetTypeError("No data providers are available yet.")
+
+    per_provider: List[List[InstrumentInfo]] = []
+    for provider in providers:
+        try:
+            per_provider.append(provider.search(query, limit))
+        except MarketDataError:
+            continue  # one provider failing should not break the whole search
+
+    # Take results in turns (1st of each provider, then 2nd of each, ...) so one
+    # category cannot fill the whole list.
+    merged: List[InstrumentInfo] = []
+    longest = max((len(r) for r in per_provider), default=0)
+    for i in range(longest):
+        for results in per_provider:
+            if i < len(results):
+                merged.append(results[i])
+    return merged[:limit]
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\utils\__init__.py =====
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\utils\data_checks.py =====
+"""Simple data-quality checks for free data sources."""
+from typing import List, Tuple
+
+import numpy as np
+import pandas as pd
+
+SuspectPoint = Tuple[pd.Timestamp, float, float]  # (date, value, deviation from neighbours)
+
+
+def find_suspect_points(
+    series: pd.Series, sigma_multiple: float = 5.0, min_deviation: float = 0.01
+) -> List[SuspectPoint]:
+    """Find isolated one-day jumps that reverse the next day.
+
+    A point is flagged when (1) it sits far from the average of its two neighbours
+    (more than sigma_multiple times the series' typical daily move, and at least
+    min_deviation), and (2) its neighbours are close to each other, meaning the
+    price came back. A lasting level change is NOT flagged.
+    """
+    values = series.to_numpy(dtype=float)
+    if len(values) < 20:
+        return []
+
+    returns = values[1:] / values[:-1] - 1
+    median = np.median(returns)
+    sigma = 1.4826 * np.median(np.abs(returns - median))  # robust spread of daily moves
+    if not np.isfinite(sigma) or sigma <= 0:
+        return []
+    threshold = max(sigma * sigma_multiple, min_deviation)
+
+    before, middle, after = values[:-2], values[1:-1], values[2:]
+    deviation = np.abs(middle / ((before + after) / 2) - 1)
+    reverted = np.abs(after / before - 1) < deviation / 2
+    flagged = np.where((deviation > threshold) & reverted)[0]
+    return [(series.index[i + 1], float(values[i + 1]), float(deviation[i])) for i in flagged]
+
+
+def describe_suspects(points: List[SuspectPoint], max_listed: int = 3) -> str:
+    listed = ", ".join(
+        f"{d.date()} ({v:g}, {dev * 100:.1f}% away from its neighbouring days)"
+        for d, v, dev in points[:max_listed]
+    )
+    more = f" and {len(points) - max_listed} more" if len(points) > max_listed else ""
+    return (
+        f"{len(points)} isolated one-day move(s) that reversed the next day were detected, "
+        f"for example {listed}{more}. These can be genuine news-driven moves or errors in "
+        "the free data source. Check them against another source before relying on them."
+    )
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module2_market_analysis\utils\date_utils.py =====
+"""Date and data-cleaning helpers shared by all providers and services."""
+from datetime import date
+from typing import Dict, Optional, Tuple
+
+import pandas as pd
+
+from app.modules.module2_market_analysis.exceptions import (
+    InsufficientDataError,
+    InvalidRequestError,
+)
+
+# Supported period codes -> number of years (None = all available history)
+PERIOD_YEARS = {"1y": 1, "3y": 3, "5y": 5, "10y": 10, "max": None}
+
+
+def get_start_date(period: str, today: Optional[date] = None) -> Optional[date]:
+    """Convert '5y' into a start date. 'max' returns None (no start limit)."""
+    key = (period or "").strip().lower()
+    if key not in PERIOD_YEARS:
+        allowed = ", ".join(PERIOD_YEARS.keys())
+        raise InvalidRequestError(
+            f"Invalid period '{period}'. Allowed values: {allowed}."
+        )
+    years = PERIOD_YEARS[key]
+    if years is None:
+        return None
+    today = today or date.today()
+    return (pd.Timestamp(today) - pd.DateOffset(years=years)).date()
+
+
+def clean_series(
+    series: pd.Series, allow_non_positive: bool = False
+) -> Tuple[pd.Series, Dict[str, int]]:
+    """Make a raw series safe for calculations.
+
+    Steps: convert to numbers -> drop missing -> drop zero/negative prices
+    (invalid for prices; pass allow_non_positive=True for interest rates)
+    -> remove duplicate dates (keep the last) -> sort by date.
+
+    Returns (clean_series, quality_report). Nothing is invented or filled in.
+    """
+    raw_points = len(series)
+    s = pd.to_numeric(series, errors="coerce")
+    s.index = pd.to_datetime(s.index)
+    if s.index.tz is not None:
+        s.index = s.index.tz_localize(None)
+
+    before = len(s)
+    s = s.dropna()
+    dropped_missing = before - len(s)
+
+    dropped_non_positive = 0
+    if not allow_non_positive:
+        before = len(s)
+        s = s[s > 0]
+        dropped_non_positive = before - len(s)
+
+    before = len(s)
+    s = s[~s.index.duplicated(keep="last")]
+    dropped_duplicates = before - len(s)
+
+    s = s.sort_index()
+
+    if s.empty:
+        raise InsufficientDataError("No valid data points remain after cleaning.")
+
+    quality = {
+        "raw_points": raw_points,
+        "valid_points": len(s),
+        "dropped_missing": dropped_missing,
+        "dropped_non_positive": dropped_non_positive,
+        "dropped_duplicates": dropped_duplicates,
+    }
+    return s, quality
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\scripts\build_reit_invit_catalogue.py =====
+"""Build the Indian REIT / InvIT catalogue from Yahoo Finance (version 2).
+
+Run from the project root:   python scripts/build_reit_invit_catalogue.py
+
+For each trust it collects candidate symbols from Yahoo search, adds the NSE/BSE twin
+of each, plus a few direct symbols, and keeps one ONLY if:
+  - it returns real, recent price history, and
+  - Yahoo's own name for it matches the trust.
+NSE is preferred over BSE. Anything that cannot be verified is reported and left out.
+Output: app/modules/module2_market_analysis/data/india_reit_invit_catalogue.json
+"""
+import json
+import sys
+import time
+from datetime import date, datetime, timezone
+from pathlib import Path
+
+import yfinance as yf
+
+OUT = Path("app/modules/module2_market_analysis/data/india_reit_invit_catalogue.json")
+MAX_STALE_DAYS = 21  # the last trade must be recent
+
+# (type, search queries, name keyword groups [a group matches if ALL words appear], direct symbols to try)
+ENTITIES = [
+    ("reit", ["Embassy Office Parks REIT", "Embassy Office Parks"], [["embassy"]], []),
+    ("reit", ["Mindspace Business Parks REIT", "Mindspace REIT", "Mindspace"],
+     [["mindspace"]], ["MINDSPACE.NS", "MINDSPACE.BO"]),
+    ("reit", ["Brookfield India Real Estate Trust", "Brookfield India REIT"], [["brookfield"]], []),
+    ("reit", ["Nexus Select Trust"], [["nexus", "select"]], []),
+    ("reit", ["Knowledge Realty Trust"], [["knowledge", "realty"]], []),
+    ("reit", ["Bagmane Prime Office REIT", "Bagmane REIT"], [["bagmane"]], []),
+    ("invit", ["IndiGrid Infrastructure Trust", "India Grid Trust"],
+     [["indigrid"], ["india", "grid"]], ["INDIGRID.NS", "INDIGRID.BO"]),
+    ("invit", ["PowerGrid Infrastructure Investment Trust"], [["powergrid", "infrastructure"]], []),
+    ("invit", ["IRB InvIT Fund"], [["irb", "invit"]], []),
+    ("invit", ["Raajmarg Infra Investment Trust"], [["raajmarg"]], []),
+    ("invit", ["Indus Infra Trust"], [["indus", "infra"]], []),
+    ("invit", ["Capital Infra Trust", "Capital Infra InvIT"],
+     [["capital", "infra"]], ["CAPINVIT.NS", "CAPINVIT.BO"]),
+]
+
+
+def name_matches(name: str, groups) -> bool:
+    low = name.lower()
+    return any(all(word in low for word in group) for group in groups)
+
+
+def search_candidates(query: str):
+    try:
+        quotes = yf.Search(query, max_results=10).quotes or []
+    except Exception as exc:  # noqa: BLE001
+        print(f"    search error for '{query}': {exc!r}")
+        quotes = []
+    time.sleep(1)  # be polite to Yahoo
+    return quotes
+
+
+def twin(symbol: str) -> str:
+    base, _, suffix = symbol.partition(".")
+    return f"{base}.{'BO' if suffix == 'NS' else 'NS'}"
+
+
+def verify(symbol: str, groups, fallback_name: str = ""):
+    try:
+        ticker = yf.Ticker(symbol)
+        df = ticker.history(period="max", interval="1d", auto_adjust=False,
+                            actions=False, timeout=20)
+        if df is None or df.empty or "Close" not in df.columns:
+            return None
+        closes = df["Close"].dropna()
+        if closes.empty:
+            return None
+        meta = ticker.history_metadata or {}
+        name = meta.get("longName") or meta.get("shortName") or fallback_name
+        if not name or not name_matches(name, groups):
+            return None
+        info = {
+            "name": name,
+            "currency": meta.get("currency") or "INR",
+            "first_date": closes.index[0].date().isoformat(),
+            "last_date": closes.index[-1].date().isoformat(),
+            "points": len(closes),
+        }
+        if (date.today() - date.fromisoformat(info["last_date"])).days > MAX_STALE_DAYS:
+            return None
+        return info
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def main() -> None:
+    entries, missing = [], []
+    previous = []
+    if OUT.exists():
+        try:
+            previous = json.loads(OUT.read_text(encoding="utf-8")).get("entries", [])
+        except (OSError, ValueError):
+            previous = []
+    for kind, queries, groups, direct in ENTITIES:
+        label = queries[0]
+        found = {}  # symbol -> name seen in search
+        for query in queries:
+            for item in search_candidates(query):
+                symbol = (item.get("symbol") or "").upper()
+                name = item.get("longname") or item.get("shortname") or ""
+                base = symbol.split(".")[0]
+                if (symbol.endswith((".NS", ".BO")) and "-" not in base
+                        and name_matches(name, groups)):
+                    found.setdefault(symbol, name)
+            if found:
+                break
+
+        remembered = [e["symbol"] for e in previous
+                      if e.get("type") == kind and name_matches(e.get("name", ""), groups)]
+        to_try = (list(found) + [twin(s) for s in found]
+                  + [d.upper() for d in direct] + remembered)
+        ordered = sorted(dict.fromkeys(to_try), key=lambda s: (not s.endswith(".NS"), s))
+
+        chosen = None
+        for symbol in ordered:
+            info = verify(symbol, groups, found.get(symbol, ""))
+            if info:
+                chosen = {"symbol": symbol, "type": kind,
+                          "exchange": "NSE" if symbol.endswith(".NS") else "BSE", **info}
+                break
+
+        if chosen:
+            entries.append(chosen)
+            print(f"[OK]        {kind.upper():5} {label} -> {chosen['symbol']} | {chosen['name']} | "
+                  f"{chosen['first_date']} to {chosen['last_date']} | {chosen['points']} days | "
+                  f"{chosen['currency']}")
+        else:
+            missing.append(label)
+            print(f"[NOT FOUND] {kind.upper():5} {label}   (symbols tried: {ordered or 'none'})")
+
+    if not entries:
+        sys.exit("Nothing could be verified. The catalogue file was NOT written.")
+
+    OUT.parent.mkdir(parents=True, exist_ok=True)
+    OUT.write_text(
+        json.dumps(
+            {
+                "generated_at": datetime.now(timezone.utc).isoformat(),
+                "source": "Yahoo Finance symbol search; each symbol verified by downloaded "
+                          "price history and a matching Yahoo name",
+                "entries": entries,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    print(f"\nWrote {len(entries)} entries to {OUT}")
+    if missing:
+        print("Not verified (left out):", ", ".join(missing))
+
+
+main()
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\scripts\check_portfolio_libs.py =====
+"""Checks that PyPortfolioOpt, cvxpy and SciPy work together on this machine."""
+import numpy as np
+import pandas as pd
+
+import cvxpy
+import scipy
+import pypfopt
+from pypfopt import EfficientCVaR, EfficientFrontier, expected_returns, risk_models
+
+print("versions: pypfopt", pypfopt.__version__, "| cvxpy", cvxpy.__version__,
+      "| scipy", scipy.__version__, "| numpy", np.__version__, "| pandas", pd.__version__)
+print("solvers:", cvxpy.installed_solvers())
+
+rng = np.random.default_rng(0)
+days = pd.bdate_range("2023-01-02", periods=500)
+returns = pd.DataFrame(
+    rng.normal([0.0004, 0.0003, 0.0001, 0.0005], [0.012, 0.010, 0.002, 0.015], size=(500, 4)),
+    index=days, columns=["EQ1", "EQ2", "DEBT", "GROWTH"],
+)
+prices = (1 + returns).cumprod() * 100
+
+mu = expected_returns.mean_historical_return(prices)
+cov = risk_models.CovarianceShrinkage(prices).ledoit_wolf()
+
+ef = EfficientFrontier(mu, cov, weight_bounds=(0, 0.6))
+ef.min_volatility()
+print("min-volatility weights:", dict(ef.clean_weights()))
+print("performance (return, volatility, Sharpe):", ef.portfolio_performance(risk_free_rate=0.07))
+
+ec = EfficientCVaR(mu, returns, weight_bounds=(0, 0.6), beta=0.95)
+ec.min_cvar()
+print("min-CVaR weights:", dict(ec.clean_weights()))
+print("performance (return, CVaR):", ec.portfolio_performance())
+print("OK: all libraries work together")
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\scripts\inspect_worldbank.py =====
+"""Throwaway helper: download the World Bank monthly Pink Sheet and show its layout."""
+import re
+import sys
+from pathlib import Path
+
+import httpx
+import pandas as pd
+
+PAGE_URL = "https://www.worldbank.org/en/research/commodity-markets"
+HEADERS = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AlgoRidge-student-project"}
+OUT = Path("scripts/pinksheet_monthly.xlsx")
+CATALOGUE = Path("scripts/pinksheet_columns.txt")
+
+
+def find_link() -> str:
+    html = httpx.get(PAGE_URL, headers=HEADERS, timeout=30, follow_redirects=True).text
+    found = re.findall(
+        r'(?:https?://thedocs\.worldbank\.org)?/en/doc/[^"\'\s<>]*CMO-Historical-Data-Monthly\.xlsx',
+        html,
+    )
+    links = []
+    for link in found:
+        if link.startswith("/"):
+            link = "https://thedocs.worldbank.org" + link
+        if link not in links:
+            links.append(link)
+    print("Links found on the page:", links)
+    if not links:
+        sys.exit(
+            "No link found. Open the page in your browser, right-click 'Monthly prices (XLS)', "
+            "choose 'Copy link address', and run:\n"
+            '  python scripts/inspect_worldbank.py "<paste link here>"'
+        )
+    return links[0]
+
+
+def main() -> None:
+    url = sys.argv[1] if len(sys.argv) > 1 else find_link()
+    print("Downloading:", url)
+    resp = httpx.get(url, headers=HEADERS, timeout=90, follow_redirects=True)
+    print("HTTP status:", resp.status_code, "| size:", len(resp.content), "bytes")
+    if resp.status_code != 200:
+        sys.exit("Download failed. Tell me the status above.")
+    OUT.write_bytes(resp.content)
+
+    print("\nSheet names:", pd.ExcelFile(OUT).sheet_names)
+    raw = pd.read_excel(OUT, sheet_name="Monthly Prices", header=None)
+    print("Sheet shape (rows, columns):", raw.shape)
+
+    lines = []
+    for c in range(raw.shape[1]):
+        parts = [str(raw.iat[r, c]) for r in range(min(10, raw.shape[0])) if str(raw.iat[r, c]) != "nan"]
+        lines.append(f"col {c}: " + " | ".join(p[:40] for p in parts))
+    CATALOGUE.write_text("\n".join(lines), encoding="utf-8")
+    print("Column catalogue written to", CATALOGUE)
+
+    metal_cols = []
+    for c in range(raw.shape[1]):
+        head = " | ".join(str(raw.iat[r, c]) for r in range(min(10, raw.shape[0])))
+        if re.search(r"\b(gold|silver|platinum)\b", head, re.I):
+            metal_cols.append(c)
+    print("Metal columns:", metal_cols)
+
+    show = [0] + metal_cols
+    print("\nTop 10 rows (header area) of the date column and metal columns:")
+    print(raw.iloc[:10, show].to_string())
+    print("\nLast 4 rows:")
+    print(raw.iloc[-4:, show].to_string())
+
+
+main()
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\tests\test_module2_api_errors.py =====
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from app.main import app
+from app.modules.module2_market_analysis.error_handlers import register_error_handlers
+
+client = TestClient(app)
+BASE = "/api/v1/market-analysis"
+
+
+def test_bad_identifier_uses_standard_error_format():
+    r = client.get(f"{BASE}/history", params={
+        "asset_type": "stock", "identifier": "bad id!", "period": "1y", "frequency": "daily"})
+    assert r.status_code == 422
+    detail = r.json()["detail"]
+    assert detail["error_code"] == "invalid_request"
+    assert detail["fields"][0]["field"] == "identifier"
+    assert "identifier" in detail["message"]
+
+
+def test_missing_asset_type():
+    r = client.get(f"{BASE}/history", params={"identifier": "TCS.NS"})
+    detail = r.json()["detail"]
+    assert r.status_code == 422
+    assert detail["fields"][0]["field"] == "asset_type"
+    assert "required" in detail["fields"][0]["message"]
+
+
+def test_unknown_asset_type():
+    r = client.get(f"{BASE}/history", params={"asset_type": "banana", "identifier": "TCS.NS"})
+    detail = r.json()["detail"]
+    assert r.status_code == 422
+    assert detail["fields"][0]["field"] == "asset_type"
+    assert "must be one of" in detail["fields"][0]["message"]
+
+
+def test_compare_needs_two_investments():
+    r = client.post(f"{BASE}/compare", json={
+        "investments": [{"asset_type": "stock", "symbol": "TCS.NS"}]})
+    detail = r.json()["detail"]
+    assert r.status_code == 422
+    assert detail["fields"][0]["field"] == "investments"
+    assert "at least 2" in detail["fields"][0]["message"]
+
+
+def test_other_modules_keep_default_format():
+    mini = FastAPI()
+    register_error_handlers(mini)
+
+    @mini.get("/other")
+    def other(n: int):
+        return {"n": n}
+
+    r = TestClient(mini).get("/other", params={"n": "abc"})
+    assert r.status_code == 422
+    assert isinstance(r.json()["detail"], list)  # FastAPI's standard list, not our format
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\tests\test_module2_calculations.py =====
+from datetime import date
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from app.modules.module2_market_analysis.calculations.correlation import correlation_matrix
+from app.modules.module2_market_analysis.calculations.drawdown import max_drawdown
+from app.modules.module2_market_analysis.calculations.normalization import (
+    align_series, normalize_to_base,
+)
+from app.modules.module2_market_analysis.calculations.returns import (
+    cagr, periodic_returns, total_return,
+)
+from app.modules.module2_market_analysis.calculations.risk_metrics import annualized_volatility
+from app.modules.module2_market_analysis.exceptions import (
+    InsufficientDataError, InvalidRequestError,
+)
+from app.modules.module2_market_analysis.utils.date_utils import clean_series, get_start_date
+
+
+def make(values, start="2024-01-01"):
+    return pd.Series(values, index=pd.date_range(start, periods=len(values), freq="D"), dtype=float)
+
+
+def test_total_return():
+    assert total_return(make([100, 110, 121])) == pytest.approx(0.21)
+
+
+def test_cagr_two_years():
+    s = pd.Series([100, 121], index=pd.to_datetime(["2021-01-01", "2023-01-01"]))
+    assert cagr(s) == pytest.approx(0.10, abs=0.001)
+
+
+def test_cagr_none_when_under_one_year():
+    s = pd.Series([100, 110], index=pd.to_datetime(["2024-01-01", "2024-06-01"]))
+    assert cagr(s) is None
+
+
+def test_periodic_returns():
+    r = periodic_returns(make([100, 110, 99]))
+    assert list(r.round(6)) == [0.1, -0.1]
+
+
+def test_annualized_volatility_monthly():
+    r = pd.Series([0.01, -0.01, 0.01, -0.01])
+    assert annualized_volatility(r, 12) == pytest.approx(0.04)
+
+
+def test_volatility_needs_two_returns():
+    with pytest.raises(InsufficientDataError):
+        annualized_volatility(pd.Series([0.01]), 12)
+
+
+def test_max_drawdown():
+    result = max_drawdown(make([100, 120, 90, 130]))
+    assert result["max_drawdown"] == pytest.approx(-0.25)
+    assert result["peak_date"] == "2024-01-02"
+    assert result["trough_date"] == "2024-01-03"
+    assert result["recovery_date"] == "2024-01-04"
+
+
+def test_max_drawdown_not_recovered():
+    result = max_drawdown(make([100, 120, 90, 100]))
+    assert result["recovery_date"] is None
+
+
+def test_normalize_to_base():
+    assert list(normalize_to_base(make([50, 60, 75]))) == pytest.approx([100, 120, 150])
+
+
+def test_correlation_perfect_and_inverse():
+    a = pd.Series([0.01, 0.02, -0.01, 0.03, 0.00, 0.015])
+    df = pd.DataFrame({"A": a, "B": 2 * a, "C": -a})
+    corr, n = correlation_matrix(df, min_overlap=3)
+    assert corr.loc["A", "B"] == pytest.approx(1.0)
+    assert corr.loc["A", "C"] == pytest.approx(-1.0)
+    assert n == 6
+
+
+def test_correlation_insufficient_overlap():
+    a = pd.Series([0.01, 0.02, -0.01, 0.03, 0.00])
+    df = pd.DataFrame({"A": a, "B": a * 1.5})
+    with pytest.raises(InsufficientDataError):
+        correlation_matrix(df)  # default needs 12
+
+
+def test_align_series_monthly():
+    daily = pd.Series(
+        np.arange(100, 100 + len(pd.bdate_range("2024-01-01", "2024-06-28")), dtype=float),
+        index=pd.bdate_range("2024-01-01", "2024-06-28"),
+    )
+    monthly = pd.Series(
+        [10.0, 11.0, 12.0, 13.0],
+        index=pd.to_datetime(["2024-03-31", "2024-04-30", "2024-05-31", "2024-06-30"]),
+    )
+    df = align_series({"daily": daily, "monthly": monthly}, "monthly")
+    assert len(df) == 4
+    assert df.index[0] == pd.Timestamp("2024-03-31")
+
+
+def test_clean_series():
+    idx = pd.to_datetime(
+        ["2024-01-03", "2024-01-01", "2024-01-02", "2024-01-02", "2024-01-04", "2024-01-05"]
+    )
+    raw = pd.Series([3, 1, 2, 2.5, -5, np.nan], index=idx)
+    clean, q = clean_series(raw)
+    assert list(clean) == [1.0, 2.5, 3.0]
+    assert q["dropped_missing"] == 1
+    assert q["dropped_non_positive"] == 1
+    assert q["dropped_duplicates"] == 1
+
+
+def test_period_to_start_date():
+    assert get_start_date("1y", today=date(2026, 11, 27)) == date(2025, 11, 27)
+    assert get_start_date("max") is None
+
+
+def test_invalid_period():
+    with pytest.raises(InvalidRequestError):
+        get_start_date("2y")
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\tests\test_module2_data_checks.py =====
+import numpy as np
+import pandas as pd
+
+from app.modules.module2_market_analysis.utils.data_checks import find_suspect_points
+
+
+def make(values):
+    return pd.Series(values, index=pd.date_range("2024-01-01", periods=len(values)), dtype=float)
+
+
+def test_flags_isolated_reversed_spike():
+    values = [100 + 0.1 * i for i in range(40)]
+    values[20] *= 1.05  # one-day spike that comes back
+    found = find_suspect_points(make(values))
+    assert len(found) == 1
+    assert found[0][0] == make(values).index[20]
+
+
+def test_ignores_lasting_step_change():
+    values = list(100 + 0.05 * np.sin(np.arange(60)))
+    for i in range(30, 60):
+        values[i] += 10  # a real level change that stays
+    assert find_suspect_points(make(values)) == []
+
+
+def test_ignores_short_or_flat_series():
+    assert find_suspect_points(make([100 + i for i in range(10)])) == []
+    assert find_suspect_points(make([100.0] * 30)) == []
+
+===== requirements.txt =====
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+sqlalchemy==2.0.36
+psycopg2-binary==2.9.10
+pydantic==2.10.4
+python-dotenv==1.0.1
+httpx==0.28.1
+google-auth==2.37.0
+requests==2.32.3
+pytest==8.3.4
+pandas==3.1.1
+numpy==2.5.5
+yfinance==1.8.0
+openpyxl==3.1.5
+PyPortfolioOpt==1.6.0
+cvxpy==1.9.4
+scipy==1.18.1
+scikit-learn==1.9.1
+
+===== app\main.py =====
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.core.config import settings
+from app.database import models  # noqa: F401  (registers tables)
+from app.database.connection import Base, engine
+from app.modules.module1_investor_profiling.routes import router as module1_router
+from app.modules.module2_market_analysis.routes import router as module2_router
+from app.modules.module2_market_analysis.error_handlers import register_error_handlers
+from app.modules.module3_portfolio_optimization.routes import router as module3_router
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    Base.metadata.create_all(bind=engine)
+    yield
+
+
+app = FastAPI(title="AlgoRidge Wealth Engine API", version="0.1.0", lifespan=lifespan)
+
+app.add_middleware(CORSMiddleware, allow_origins=settings.CORS_ORIGINS,
+                   allow_methods=["*"], allow_headers=["*"])
+
+app.include_router(module1_router)
+app.include_router(module2_router)
+register_error_handlers(app)
+app.include_router(module3_router)
+
+@app.get("/health", tags=["System"])
+def health():
+    return {"status": "ok"}
+
+===== .env.example =====
+DATABASE_URL=sqlite:///./algoridge.db
+# PostgreSQL: DATABASE_URL=postgresql+psycopg2://postgres:password@localhost:5432/algoridge
+
+AUTH_MODE=dev
+GOOGLE_CLIENT_ID=
+
+GROQ_API_KEY==your_groq_api_key_here
+GROQ_MODEL=openai/gpt-oss-120b
+GROQ_TIMEOUT_SECONDS=5
+ENABLE_LLM_EXPLANATION=true
+
+CORS_ORIGINS=*
+# Optional free CoinGecko Demo key (https://www.coingecko.com/en/developers/dashboard).
+# The crypto provider works without it, with lower rate limits.
+COINGECKO_DEMO_API_KEY=
+# Quote currency for crypto prices: inr or usd
+CRYPTO_VS_CURRENCY=inr

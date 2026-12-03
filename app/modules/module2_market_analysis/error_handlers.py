@@ -12,7 +12,7 @@ from fastapi.exception_handlers import request_validation_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-MODULE2_PREFIX = "/api/v1/market-analysis"
+MODULE2_PREFIX = ("/api/v1/market-analysis", "/api/v1/portfolio")  # Modules 2 and 3
 _LOCATION_WORDS = {"query", "body", "path", "header", "cookie"}
 MAX_LISTED = 5
 

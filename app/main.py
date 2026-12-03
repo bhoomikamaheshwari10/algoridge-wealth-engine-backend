@@ -9,6 +9,7 @@ from app.database.connection import Base, engine
 from app.modules.module1_investor_profiling.routes import router as module1_router
 from app.modules.module2_market_analysis.routes import router as module2_router
 from app.modules.module2_market_analysis.error_handlers import register_error_handlers
+from app.modules.module3_portfolio_optimization.routes import router as module3_router
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -24,6 +25,7 @@ app.add_middleware(CORSMiddleware, allow_origins=settings.CORS_ORIGINS,
 app.include_router(module1_router)
 app.include_router(module2_router)
 register_error_handlers(app)
+app.include_router(module3_router)
 
 @app.get("/health", tags=["System"])
 def health():

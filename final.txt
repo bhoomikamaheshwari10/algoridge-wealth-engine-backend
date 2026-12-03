@@ -1,0 +1,3224 @@
+﻿
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module3_portfolio_optimization\allocation.py =====
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module3_portfolio_optimization\asset_classes.py =====
+"""Which asset class is each candidate, and may it be in a portfolio at all?
+
+Classes come from RULES, never from the client: Module 1's equity cap must not be
+bypassable by relabelling. When a rule cannot tell, the holding counts as EQUITY
+(the safe side for the user's equity limit).
+"""
+import math
+import re
+from dataclasses import dataclass, field
+from typing import List, Optional, Tuple
+
+from app.modules.module2_market_analysis.schemas import AssetType
+
+EQUITY, DEBT, GOLD, COMMODITY = "equity", "debt", "gold", "commodity"
+
+INVESTABLE_TYPES = {
+    AssetType.STOCK, AssetType.MUTUAL_FUND, AssetType.ETF, AssetType.REIT, AssetType.INVIT,
+}
+SINGLE_ISSUER_TYPES = {AssetType.STOCK, AssetType.REIT, AssetType.INVIT}
+
+MAX_WEIGHT_SINGLE_ISSUER = 0.35   # one company or trust
+MAX_WEIGHT_DIVERSIFIED = 0.60     # a fund or ETF already holds many securities
+MIN_CANDIDATES = 3
+MAX_CANDIDATES = 15
+
+_NOT_INVESTABLE = {
+    AssetType.INDEX: "An index is a calculated number, not something you can buy. Use an "
+                     "ETF or index fund that tracks it (for example NIFTYBEES.NS).",
+    AssetType.GOLD: "World Bank gold is a monthly average price in US dollars, not something "
+                    "you can hold. Use a gold ETF such as GOLDBEES.NS.",
+    AssetType.SILVER: "World Bank silver is a monthly average price in US dollars, not "
+                      "something you can hold. Use a silver ETF if one is available.",
+    AssetType.COMMODITY: "World Bank commodity prices are reference series, not holdings.",
+    AssetType.FOREX: "A currency pair is not a portfolio holding here.",
+    AssetType.CRYPTO: "Crypto is not included in portfolios yet: the free data source only "
+                      "provides the last 365 days.",
+    AssetType.PPF: "PPF has contribution limits and a lock-in, so it cannot be freely "
+                   "allocated. Its declared rate is used as the risk-free benchmark.",
+    AssetType.EPF: "EPF depends on salary contributions, so it cannot be freely allocated. "
+                   "Its declared rate is used as a benchmark.",
+}
+
+
+def not_investable_reason(asset_type: AssetType) -> str:
+    return _NOT_INVESTABLE.get(
+        asset_type, "This category is not available for portfolios yet (no verified data)."
+    )
+
+
+def max_weight_for(asset_type: AssetType) -> float:
+    return MAX_WEIGHT_SINGLE_ISSUER if asset_type in SINGLE_ISSUER_TYPES else MAX_WEIGHT_DIVERSIFIED
+
+
+def allows_fractional_units(asset_type: AssetType) -> bool:
+    return asset_type == AssetType.MUTUAL_FUND
+
+
+@dataclass
+class Classification:
+    asset_class: str
+    basis: str
+    counts_toward_equity_cap: bool
+    notes: List[str] = field(default_factory=list)
+
+
+_GOLD_WORD = re.compile(r"\bgold\b", re.IGNORECASE)
+_SILVER_WORD = re.compile(r"\bsilver\b", re.IGNORECASE)
+_DEBT_WORDS = re.compile(
+    r"\b(liquid|overnight|gilt|g-?sec|bonds?|treasury|sdl|money market|debt|fixed maturity)\b",
+    re.IGNORECASE,
+)
+
+
+def _category_from_notes(series_notes: List[str]) -> Optional[str]:
+    for note in series_notes:
+        if note.startswith("Category:"):
+            return note[len("Category:"):].strip().rstrip(".")
+    return None
+
+
+def _by_name(name: str) -> Optional[Tuple[str, str]]:
+    if _GOLD_WORD.search(name):
+        return GOLD, "the name contains 'gold'"
+    if _SILVER_WORD.search(name):
+        return COMMODITY, "the name contains 'silver'"
+    if _DEBT_WORDS.search(name):
+        return DEBT, "the name contains a debt word (liquid, gilt, bond, ...)"
+    return None
+
+
+def classify(asset_type: AssetType, name: str, series_notes: List[str]) -> Classification:
+    if asset_type in (AssetType.STOCK, AssetType.REIT, AssetType.INVIT):
+        notes = []
+        if asset_type != AssetType.STOCK:
+            notes.append("REIT/InvIT units count toward the equity limit (the safe side).")
+        return Classification(EQUITY, "listed share or unit", True, notes)
+
+    if asset_type == AssetType.MUTUAL_FUND:
+        category = _category_from_notes(series_notes)
+        if category:
+            low = category.lower()
+            if low.startswith("debt"):
+                return Classification(DEBT, f"AMFI category: {category}", False)
+            if low.startswith("equity"):
+                return Classification(EQUITY, f"AMFI category: {category}", True)
+            if low.startswith("hybrid"):
+                return Classification(
+                    EQUITY, f"AMFI category: {category}", True,
+                    ["Hybrid funds hold both equity and debt. They are counted fully as "
+                     "equity, the safe side for your limit."],
+                )
+        guess = _by_name(name)
+        if guess:
+            return Classification(guess[0], f"fund name rule: {guess[1]}", guess[0] == EQUITY)
+        return Classification(
+            EQUITY, "unclear, so counted as equity (the safe side)", True,
+            ["This fund could not be classified automatically, so it counts as equity."],
+        )
+
+    # ETF
+    guess = _by_name(name)
+    if guess:
+        return Classification(guess[0], f"ETF name rule: {guess[1]}", guess[0] == EQUITY)
+    return Classification(
+        EQUITY, "ETF name rule: no gold or debt words found, counted as equity", True
+    )
+
+
+def check_feasibility(max_equity_pct: int, items: List[Tuple[bool, float]]) -> dict:
+    """Can this selection be fully invested while keeping equity within the cap?
+
+    items = [(counts_toward_equity_cap, max_weight), ...]
+    Most investable = min(equity cap, total equity room) + total non-equity room.
+    """
+    cap = max_equity_pct / 100
+    equity_room = sum(weight for is_equity, weight in items if is_equity)
+    other_room = sum(weight for is_equity, weight in items if not is_equity)
+    reachable = min(cap, equity_room) + other_room
+    feasible = reachable >= 1 - 1e-9
+    missing = max(0.0, 1 - reachable)
+    extra = 0 if feasible else math.ceil(missing / MAX_WEIGHT_DIVERSIFIED - 1e-9)
+    return {
+        "feasible": feasible,
+        "max_investable_pct": round(min(reachable, 1.0) * 100, 1),
+        "extra_non_equity_candidates_needed": extra,
+    }
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module3_portfolio_optimization\candidate_service.py =====
+"""Builds the candidate-check report: what each candidate is, its limits, and feasibility."""
+from datetime import datetime, timezone
+
+from app.modules.module2_market_analysis.calculations.returns import (
+    DAYS_PER_YEAR,
+    cagr,
+    periodic_returns,
+)
+from app.modules.module2_market_analysis.calculations.risk_metrics import annualized_volatility
+from app.modules.module2_market_analysis.services.analysis_service import MIN_YEARS_FOR_CAGR
+from app.modules.module2_market_analysis.services.history_service import DISCLAIMER
+from app.modules.module3_portfolio_optimization.asset_classes import check_feasibility
+from app.modules.module3_portfolio_optimization.data_service import load_candidate_set
+from app.modules.module3_portfolio_optimization.schemas import (
+    CandidateCheckRequest,
+    CandidateCheckResponse,
+    CandidateInfo,
+    CandidateWindow,
+    ClassCount,
+    FeasibilityInfo,
+    ProfileLimitsResponse,
+)
+
+
+def check_candidates(limits: ProfileLimitsResponse, request: CandidateCheckRequest) -> CandidateCheckResponse:
+    data = load_candidate_set(request.candidates, request.period, request.frequency)
+    df = data.prices
+    ppy = data.periods_per_year
+    start_ts, end_ts = df.index[0], df.index[-1]
+
+    infos = []
+    for c in data.candidates:
+        prices = df[c.id]
+        annual_return = cagr(prices, min_years=MIN_YEARS_FOR_CAGR)
+        annual_vol = annualized_volatility(periodic_returns(prices), ppy)
+        meta = c.loaded.metadata
+        series = c.loaded.series
+        notes = list(c.classification.notes) + [n for n in c.loaded.notes if "isolated one-day" in n]
+        infos.append(
+            CandidateInfo(
+                id=c.id,
+                identifier=meta.identifier,
+                name=meta.name,
+                asset_type=c.asset_type,
+                series_kind=meta.series_kind,
+                asset_class=c.classification.asset_class,
+                counts_toward_equity_cap=c.classification.counts_toward_equity_cap,
+                classification_basis=c.classification.basis,
+                currency=meta.currency,
+                unit=meta.unit,
+                source=meta.source,
+                latest_price=round(float(c.loaded.latest_value), 4),
+                latest_date=c.loaded.latest_date.date().isoformat(),
+                history_start=series.index[0].date().isoformat(),
+                own_history_years=round((series.index[-1] - series.index[0]).days / DAYS_PER_YEAR, 2),
+                annualized_return_pct=round(annual_return * 100, 2) if annual_return is not None else None,
+                annualized_volatility_pct=round(annual_vol * 100, 2),
+                max_weight_pct=round(c.max_weight * 100, 1),
+                fractional_units=c.fractional_units,
+                notes=notes,
+            )
+        )
+
+    summary = {}
+    for c in data.candidates:
+        row = summary.setdefault(c.classification.asset_class, [0, 0.0])
+        row[0] += 1
+        row[1] += c.max_weight
+    class_summary = [
+        ClassCount(asset_class=name, count=row[0], max_total_weight_pct=round(row[1] * 100, 1))
+        for name, row in sorted(summary.items())
+    ]
+
+    feas = check_feasibility(
+        limits.max_equity_pct,
+        [(c.classification.counts_toward_equity_cap, c.max_weight) for c in data.candidates],
+    )
+    if feas["feasible"]:
+        message = (
+            f"This selection can be fully invested while keeping equity within your "
+            f"{limits.max_equity_pct}% limit."
+        )
+    else:
+        message = (
+            f"Under your {limits.max_equity_pct}% equity limit this selection can hold at most "
+            f"{feas['max_investable_pct']}% of the money. Add at least "
+            f"{feas['extra_non_equity_candidates_needed']} more non-equity candidate(s), such as "
+            "a debt or liquid fund, or a gold ETF."
+        )
+    warnings = list(data.warnings)
+    if not feas["feasible"]:
+        warnings.append(message)
+
+    methodology = [
+        f"Prices and NAVs come from Module 2 at {data.frequency} frequency. Only dates where every "
+        f"candidate has a value are used ({len(df)} dates, {start_ts.date()} to {end_ts.date()}).",
+        "Asset classes come from fixed rules (AMFI category for funds, the name for ETFs, the type "
+        "for stocks and trusts). They cannot be changed by the client. When unsure, a holding counts "
+        "as equity, the safe side for your equity limit.",
+        "annualized_return_pct is the compound annual growth rate over the common window, from "
+        "price or NAV only. It is a historical figure, not a forecast.",
+        f"annualized_volatility_pct = standard deviation of {data.frequency} returns x sqrt({ppy}).",
+        "Maximum weights: 35% for a single company or trust, 60% for a fund or ETF (which already "
+        "holds many securities).",
+    ]
+
+    return CandidateCheckResponse(
+        user_id=limits.user_id,
+        risk_category=limits.risk_category,
+        risk_category_label=limits.risk_category_label,
+        max_equity_pct=limits.max_equity_pct,
+        frequency=data.frequency,
+        periods_per_year=ppy,
+        window=CandidateWindow(
+            requested_period=data.requested_period,
+            start_date=start_ts.date().isoformat(),
+            end_date=end_ts.date().isoformat(),
+            aligned_points=len(df),
+            return_observations=len(df) - 1,
+            history_years=round((end_ts - start_ts).days / DAYS_PER_YEAR, 2),
+            limited_by=data.limited_by,
+        ),
+        candidates=infos,
+        class_summary=class_summary,
+        feasibility=FeasibilityInfo(
+            max_equity_pct=limits.max_equity_pct,
+            feasible=feas["feasible"],
+            max_investable_pct=feas["max_investable_pct"],
+            extra_non_equity_candidates_needed=feas["extra_non_equity_candidates_needed"],
+            message=message,
+        ),
+        warnings=warnings,
+        methodology=methodology,
+        retrieved_at=datetime.now(timezone.utc).isoformat(),
+        disclaimer=DISCLAIMER,
+    )
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module3_portfolio_optimization\data_service.py =====
+"""Loads candidate series through Module 2, aligns them, and prepares the price table.
+
+Module 3 never fetches data itself: it reuses Module 2's load_series() and
+align_series(), so the cleaning rules, sources and notes are identical.
+"""
+from dataclasses import dataclass, field
+from typing import List, Optional
+
+import pandas as pd
+
+from app.modules.module2_market_analysis.calculations.normalization import align_series
+from app.modules.module2_market_analysis.calculations.returns import get_periods_per_year
+from app.modules.module2_market_analysis.exceptions import (
+    InsufficientDataError,
+    InvalidRequestError,
+    MarketDataError,
+)
+from app.modules.module2_market_analysis.schemas import AssetType, SeriesKind
+from app.modules.module2_market_analysis.services.history_service import (
+    LoadedSeries,
+    load_series,
+)
+from app.modules.module2_market_analysis.utils.date_utils import get_start_date
+from app.modules.module3_portfolio_optimization.asset_classes import (
+    INVESTABLE_TYPES,
+    Classification,
+    allows_fractional_units,
+    classify,
+    max_weight_for,
+    not_investable_reason,
+)
+
+MIN_OBSERVATIONS = {"daily": 250, "weekly": 52, "monthly": 24}  # about one year of returns
+TOLERANCE_DAYS = {"daily": 7, "weekly": 14, "monthly": 35}
+LISTED_TYPES = {AssetType.STOCK, AssetType.ETF, AssetType.REIT, AssetType.INVIT}
+
+
+@dataclass
+class Candidate:
+    id: str
+    asset_type: AssetType
+    symbol: str
+    loaded: LoadedSeries
+    classification: Classification
+    max_weight: float
+    fractional_units: bool
+
+
+@dataclass
+class CandidateSet:
+    candidates: List[Candidate]
+    prices: pd.DataFrame           # common-window prices/NAVs, one column per candidate id
+    frequency: str
+    periods_per_year: int
+    requested_period: str
+    limited_by: Optional[str]
+    warnings: List[str] = field(default_factory=list)
+
+
+def _validate_refs(refs) -> None:
+    seen = set()
+    for ref in refs:
+        symbol = ref.symbol.strip()
+        key = (ref.asset_type, symbol.upper())
+        if key in seen:
+            raise InvalidRequestError(f"'{symbol}' ({ref.asset_type.value}) was selected more than once.")
+        seen.add(key)
+        if ref.asset_type not in INVESTABLE_TYPES:
+            raise InvalidRequestError(
+                f"{symbol} ({ref.asset_type.value}) cannot be used in a portfolio. "
+                f"{not_investable_reason(ref.asset_type)}"
+            )
+
+
+def load_candidate_set(refs, period: str = "5y", frequency: str = "weekly") -> CandidateSet:
+    freq = (frequency or "").strip().lower()
+    if freq not in MIN_OBSERVATIONS:
+        raise InvalidRequestError(
+            f"Unsupported frequency '{frequency}'. Allowed: daily, weekly, monthly."
+        )
+    _validate_refs(refs)
+
+    candidates: List[Candidate] = []
+    for ref in refs:
+        symbol = ref.symbol.strip()
+        try:
+            loaded = load_series(ref.asset_type, symbol, period, freq)
+        except MarketDataError as exc:
+            exc.message = f"{symbol} ({ref.asset_type.value}): {exc.message}"
+            raise
+        if loaded.metadata.series_kind not in (SeriesKind.MARKET_PRICE, SeriesKind.NAV):
+            raise InvalidRequestError(
+                f"{symbol} ({ref.asset_type.value}) is not a price or NAV series, so it "
+                "cannot be used in a portfolio."
+            )
+        candidates.append(
+            Candidate(
+                id=f"{ref.asset_type.value}:{symbol}",
+                asset_type=ref.asset_type,
+                symbol=symbol,
+                loaded=loaded,
+                classification=classify(ref.asset_type, loaded.metadata.name, loaded.metadata.notes),
+                max_weight=max_weight_for(ref.asset_type),
+                fractional_units=allows_fractional_units(ref.asset_type),
+            )
+        )
+
+    # Align on common dates (the same rule as Module 2's /compare)
+    prices = align_series({c.id: c.loaded.series for c in candidates}, freq)
+
+    # The last weekly/monthly point is labelled with the period end, which can be a
+    # FUTURE date. Use the real last data date instead.
+    last_real = min(c.loaded.latest_date for c in candidates)
+    if prices.index[-1] > last_real:
+        labels = prices.index.tolist()
+        labels[-1] = last_real
+        prices.index = pd.DatetimeIndex(labels)
+
+    observations = len(prices) - 1
+    if observations < MIN_OBSERVATIONS[freq]:
+        starts = "; ".join(f"{c.id}: {c.loaded.series.index[0].date()}" for c in candidates)
+        raise InsufficientDataError(
+            f"Only {observations} overlapping {freq} return observations are available, "
+            f"and at least {MIN_OBSERVATIONS[freq]} are needed. Their histories start on: "
+            f"{starts}. Remove the newest listing, or choose a longer period."
+        )
+
+    warnings: List[str] = []
+    tolerance = TOLERANCE_DAYS[freq]
+    starts = {c.id: c.loaded.series.index[0] for c in candidates}
+    latest_id = max(starts, key=starts.get)
+    limited_by = latest_id if (starts[latest_id] - min(starts.values())).days > tolerance else None
+    window_start = prices.index[0]
+    if limited_by:
+        warnings.append(
+            f"The common window starts on {window_start.date()} because {limited_by} only has "
+            f"history from {starts[limited_by].date()}. Older history of the others is not used."
+        )
+    else:
+        requested_start = get_start_date(period)
+        if requested_start and (window_start - pd.Timestamp(requested_start)).days > tolerance:
+            warnings.append(
+                f"Only data from {window_start.date()} is available, less than the requested {period}."
+            )
+
+    currencies = {c.loaded.metadata.currency or "unknown" for c in candidates}
+    if len(currencies) > 1:
+        warnings.append(
+            f"These candidates use different currencies ({', '.join(sorted(currencies))}). "
+            "Returns are NOT adjusted for exchange-rate changes."
+        )
+    kinds = {c.loaded.metadata.series_kind for c in candidates}
+    if SeriesKind.NAV in kinds and any(c.asset_type in LISTED_TYPES for c in candidates):
+        warnings.append(
+            "Stock and ETF prices exclude dividends, while Growth-option fund NAVs include "
+            "reinvested income. Fund returns can look slightly better than a like-for-like comparison."
+        )
+
+    return CandidateSet(
+        candidates=candidates,
+        prices=prices,
+        frequency=freq,
+        periods_per_year=get_periods_per_year(freq),
+        requested_period=period.strip().lower(),
+        limited_by=limited_by,
+        warnings=warnings,
+    )
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module3_portfolio_optimization\estimates_service.py =====
+"""Loads the inputs the optimizer needs, and shows them BEFORE any optimization (Step 4).
+
+Data comes through Module 2 (candidate histories, the Nifty 50 as the market proxy,
+and the PPF declared rate as the risk-free benchmark). The maths lives in estimators.py.
+"""
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import List
+
+import numpy as np
+
+from app.modules.module2_market_analysis.calculations.returns import DAYS_PER_YEAR
+from app.modules.module2_market_analysis.exceptions import InsufficientDataError
+from app.modules.module2_market_analysis.schemas import AssetType
+from app.modules.module2_market_analysis.services.history_service import (
+    DISCLAIMER,
+    LoadedSeries,
+    load_series,
+)
+from app.modules.module3_portfolio_optimization.data_service import (
+    CandidateSet,
+    load_candidate_set,
+)
+from app.modules.module3_portfolio_optimization.estimators import (
+    EstimateTables,
+    build_tables,
+    to_correlation,
+)
+from app.modules.module3_portfolio_optimization.schemas import (
+    CandidateCheckRequest,
+    CandidateWindow,
+    CovarianceInfo,
+    EstimateRow,
+    EstimatesResponse,
+    MarketProxyInfo,
+)
+
+MARKET_SYMBOL = "^NSEI"
+GAP_WARNING_PP = 10.0   # warn when past return and CAPM differ by more than this
+LOW_BETA = 0.2
+
+
+@dataclass
+class EstimationInputs:
+    data: CandidateSet
+    tables: EstimateTables
+    market: LoadedSeries
+    risk_free: float
+
+
+def _pct(value: float) -> float:
+    return round(float(value) * 100, 2)
+
+
+def load_estimation_inputs(request: CandidateCheckRequest, historical_weight: float) -> EstimationInputs:
+    data = load_candidate_set(request.candidates, request.period, request.frequency)
+    prices, ppy = data.prices, data.periods_per_year
+    window_start = prices.index[0]
+
+    # Market proxy (Nifty 50) and risk-free rate (PPF), both through Module 2
+    market = load_series(AssetType.INDEX, MARKET_SYMBOL, request.period, data.frequency)
+    rf_loaded = load_series(AssetType.PPF, "ppf", request.period, "monthly")
+    rates = rf_loaded.series[rf_loaded.series.index >= window_start]
+    if rates.empty:
+        rates = rf_loaded.series.iloc[[-1]]
+    risk_free = float(rates.mean()) / 100
+
+    try:
+        tables = build_tables(prices, market.series.pct_change(), ppy, risk_free, historical_weight)
+    except ValueError as exc:
+        raise InsufficientDataError(str(exc))
+    return EstimationInputs(data=data, tables=tables, market=market, risk_free=risk_free)
+
+
+def build_estimates(request: CandidateCheckRequest, historical_weight: float) -> EstimatesResponse:
+    inputs = load_estimation_inputs(request, historical_weight)
+    data, tables, market, risk_free = inputs.data, inputs.tables, inputs.market, inputs.risk_free
+    prices, ppy = data.prices, data.periods_per_year
+    window_start, window_end = prices.index[0], prices.index[-1]
+
+    names = {c.id: c.loaded.metadata.name for c in data.candidates}
+    classes = {c.id: c.classification.asset_class for c in data.candidates}
+    shrunk_vol = np.sqrt(np.diag(tables.shrunk_cov.values))
+    sample_vol = np.sqrt(np.diag(tables.sample_cov.values))
+    premium = tables.market_return - risk_free
+
+    rows: List[EstimateRow] = []
+    for i, cid in enumerate(prices.columns):
+        hist, capm = tables.historical[cid], tables.capm[cid]
+        rows.append(
+            EstimateRow(
+                id=cid,
+                name=names[cid],
+                asset_class=classes[cid],
+                historical_return_pct=_pct(hist),
+                beta=round(float(tables.betas[cid]), 2),
+                capm_return_pct=_pct(capm),
+                blended_return_pct=_pct(tables.blended[cid]),
+                historical_minus_capm_pp=_pct(hist - capm),
+                volatility_pct=_pct(shrunk_vol[i]),
+                sample_volatility_pct=_pct(sample_vol[i]),
+            )
+        )
+
+    corr = to_correlation(tables.shrunk_cov)
+    n_assets = len(prices.columns)
+
+    warnings = list(data.warnings)
+    warnings.append(
+        "Expected returns here are ESTIMATES built from past prices. They are not forecasts, "
+        "and an optimizer leans toward whichever estimate favours the best past performer."
+    )
+    if premium <= 0:
+        warnings.append(
+            f"Over this window the Nifty 50 ({_pct(tables.market_return)}% a year) did not beat "
+            f"the risk-free rate ({_pct(risk_free)}%), so CAPM estimates sit at or below the "
+            "risk-free rate for assets that move with the market."
+        )
+    big_gaps = [r for r in rows if abs(r.historical_minus_capm_pp) > GAP_WARNING_PP]
+    if big_gaps:
+        listed = "; ".join(
+            f"{r.name}: past {r.historical_return_pct}% vs CAPM {r.capm_return_pct}%" for r in big_gaps
+        )
+        warnings.append(
+            "Past return and CAPM differ by more than "
+            f"{GAP_WARNING_PP:.0f} points for: {listed}. Using the past figure alone would chase "
+            "these past winners or losers. The blend pulls the estimate toward the model."
+        )
+    if any(abs(r.beta) < LOW_BETA and r.asset_class in ("gold", "debt") for r in rows):
+        warnings.append(
+            "Gold and debt holdings barely move with the Nifty 50, so CAPM gives them roughly "
+            "the risk-free rate. That can understate (or overstate) what they earn, which is why "
+            "the blend uses both estimates."
+        )
+
+    methodology = [
+        f"Window: {len(prices)} {data.frequency} dates from {window_start.date()} to "
+        f"{window_end.date()} ({tables.observations_used} returns shared with the market proxy).",
+        "historical_return = compound annual growth implied by the price history: "
+        f"(product of (1 + {data.frequency} return)) ^ ({ppy} / number of returns) - 1.",
+        "beta = covariance(asset returns, Nifty 50 returns) / variance(Nifty 50 returns). "
+        "A beta of 1 moves with the market, 0 is unrelated to it.",
+        "capm_return = risk-free + beta x (market return - risk-free), with risk-free = "
+        f"{_pct(risk_free)}% (average PPF declared rate in the window, used as a benchmark) and "
+        f"market return = {_pct(tables.market_return)}% (Nifty 50 price index, annualised).",
+        f"blended_return = {historical_weight:.2f} x historical + {1 - historical_weight:.2f} x CAPM. "
+        "This pulls extreme past results toward a model value.",
+        "Risk: Ledoit-Wolf shrinkage covariance (toward a constant correlation, so each asset "
+        f"keeps its own volatility) of {data.frequency} returns, annualised with x {ppy}. "
+        "volatility_pct is the square root of its diagonal. sample_volatility_pct is the plain "
+        "sample estimate, shown for comparison.",
+        "None of these figures is a forecast of future returns.",
+    ]
+
+    return EstimatesResponse(
+        frequency=data.frequency,
+        periods_per_year=ppy,
+        window=CandidateWindow(
+            requested_period=data.requested_period,
+            start_date=window_start.date().isoformat(),
+            end_date=window_end.date().isoformat(),
+            aligned_points=len(prices),
+            return_observations=len(prices) - 1,
+            history_years=round((window_end - window_start).days / DAYS_PER_YEAR, 2),
+            limited_by=data.limited_by,
+        ),
+        default_method="blend",
+        historical_weight=historical_weight,
+        market=MarketProxyInfo(
+            identifier=market.metadata.identifier,
+            name=market.metadata.name,
+            annualized_return_pct=_pct(tables.market_return),
+            risk_free_rate_pct=_pct(risk_free),
+            risk_free_source="PPF declared rate (Ministry of Finance), average over the window; "
+                             "a benchmark, not a holding",
+            market_premium_pct=_pct(premium),
+        ),
+        rows=rows,
+        covariance=CovarianceInfo(
+            method="Ledoit-Wolf shrinkage (constant-correlation target)",
+            shrinkage_intensity=round(tables.shrinkage_intensity, 3),
+            ids=list(prices.columns),
+            labels=[names[c] for c in prices.columns],
+            correlation=[[round(float(v), 3) for v in row] for row in corr.values.tolist()],
+            note=(
+                f"{len(prices) - 1} {data.frequency} observations is small for {n_assets} assets, "
+                "so the raw correlations are noisy. Shrinkage pulls them toward a stable average. "
+                "0 = raw sample estimate, 1 = fully shrunk."
+            ),
+        ),
+        warnings=warnings,
+        methodology=methodology,
+        retrieved_at=datetime.now(timezone.utc).isoformat(),
+        disclaimer=DISCLAIMER,
+    )
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module3_portfolio_optimization\estimators.py =====
+"""Expected-return and risk estimators (pure functions, no data loading).
+
+Everything here takes DataFrames/Series and returns DataFrames/Series, so it can be
+tested with small made-up numbers. Expected returns are ESTIMATES from history,
+never forecasts.
+"""
+from dataclasses import dataclass
+from typing import Tuple
+
+import numpy as np
+import pandas as pd
+from pypfopt import expected_returns, risk_models
+
+DEFAULT_HISTORICAL_WEIGHT = 0.5  # share of the 'historical' estimate in the blend
+
+
+def historical_returns(prices: pd.DataFrame, periods_per_year: int) -> pd.Series:
+    """Compound annual growth rate implied by each price history (a decimal: 0.10 = 10%)."""
+    return expected_returns.mean_historical_return(
+        prices, compounding=True, frequency=periods_per_year
+    )
+
+
+def periodic_returns_frame(prices: pd.DataFrame) -> pd.DataFrame:
+    """Period-by-period simple returns, one column per asset."""
+    return prices.pct_change().dropna(how="any")
+
+
+def annualize(period_returns: pd.Series, periods_per_year: int) -> float:
+    """Compound a series of periodic returns into an annual figure."""
+    clean = period_returns.dropna()
+    return float((1 + clean).prod() ** (periods_per_year / len(clean)) - 1)
+
+
+def align_with_market(
+    asset_returns: pd.DataFrame, market_returns: pd.Series
+) -> Tuple[pd.DataFrame, pd.Series]:
+    """Keep only the dates where both the assets and the market have a return."""
+    joined = asset_returns.join(market_returns.rename("__market__"), how="inner").dropna()
+    return joined.drop(columns="__market__"), joined["__market__"]
+
+
+def compute_betas(asset_returns: pd.DataFrame, market_returns: pd.Series) -> pd.Series:
+    """beta = covariance(asset, market) / variance(market), on already-aligned returns."""
+    variance = market_returns.var(ddof=1)
+    if not np.isfinite(variance) or variance <= 0:
+        raise ValueError("The market series does not vary, so betas cannot be calculated.")
+    return asset_returns.apply(lambda column: column.cov(market_returns) / variance)
+
+
+def capm_expected(betas: pd.Series, risk_free: float, market_return: float) -> pd.Series:
+    """CAPM: expected return = risk-free + beta x (market return - risk-free)."""
+    return risk_free + betas * (market_return - risk_free)
+
+
+def blend(historical: pd.Series, model: pd.Series, weight_historical: float) -> pd.Series:
+    """Weighted mix of the historical estimate and the model estimate."""
+    if not 0.0 <= weight_historical <= 1.0:
+        raise ValueError("weight_historical must be between 0 and 1.")
+    return weight_historical * historical + (1 - weight_historical) * model.reindex(historical.index)
+
+
+def shrinkage_covariance(prices: pd.DataFrame, periods_per_year: int) -> Tuple[pd.DataFrame, float]:
+    """Ledoit-Wolf shrunk annual covariance, and the shrinkage intensity (0 to 1).
+
+    Target = constant correlation: only the CORRELATIONS are pulled toward their average,
+    and every asset keeps its own volatility. (The default 'constant variance' target would
+    drag a very calm asset such as a liquid fund toward the average volatility and make it
+    look ten times riskier than it is.)
+    """
+    estimator = risk_models.CovarianceShrinkage(prices, frequency=periods_per_year)
+    covariance = estimator.ledoit_wolf(shrinkage_target="constant_correlation")
+    return covariance, float(estimator.delta)
+
+
+def sample_covariance(prices: pd.DataFrame, periods_per_year: int) -> pd.DataFrame:
+    """Plain sample annual covariance (shown for comparison)."""
+    return risk_models.sample_cov(prices, frequency=periods_per_year)
+
+
+def to_correlation(covariance: pd.DataFrame) -> pd.DataFrame:
+    volatility = np.sqrt(np.diag(covariance.values))
+    matrix = covariance.values / np.outer(volatility, volatility)
+    return pd.DataFrame(matrix, index=covariance.index, columns=covariance.columns)
+
+
+@dataclass
+class EstimateTables:
+    """Everything the optimizer will need, computed from prices."""
+    historical: pd.Series
+    betas: pd.Series
+    capm: pd.Series
+    blended: pd.Series
+    market_return: float
+    shrunk_cov: pd.DataFrame
+    sample_cov: pd.DataFrame
+    shrinkage_intensity: float
+    observations_used: int
+
+
+def build_tables(
+    prices: pd.DataFrame,
+    market_returns: pd.Series,
+    periods_per_year: int,
+    risk_free: float,
+    historical_weight: float = DEFAULT_HISTORICAL_WEIGHT,
+    min_observations: int = 30,
+) -> EstimateTables:
+    """Historical, CAPM and blended expected returns plus the shrunk covariance.
+
+    prices: common-window prices/NAVs, one column per asset.
+    market_returns: periodic returns of the market proxy (any dates; matched by date).
+    risk_free: annual risk-free rate as a decimal (0.071 = 7.1%).
+    """
+    asset_returns = periodic_returns_frame(prices)
+    assets_aligned, market_aligned = align_with_market(asset_returns, market_returns)
+    if len(assets_aligned) < min_observations:
+        raise ValueError(
+            f"Only {len(assets_aligned)} dates have both the assets and the market; "
+            f"at least {min_observations} are needed."
+        )
+    market_return = annualize(market_aligned, periods_per_year)
+    betas = compute_betas(assets_aligned[prices.columns], market_aligned)
+    historical = historical_returns(prices, periods_per_year)
+    capm = capm_expected(betas, risk_free, market_return)
+    blended = blend(historical, capm, historical_weight)
+    shrunk, delta = shrinkage_covariance(prices, periods_per_year)
+    return EstimateTables(
+        historical=historical, betas=betas, capm=capm, blended=blended,
+        market_return=market_return, shrunk_cov=shrunk,
+        sample_cov=sample_covariance(prices, periods_per_year),
+        shrinkage_intensity=delta, observations_used=len(assets_aligned),
+    )
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module3_portfolio_optimization\optimizers.py =====
+"""Portfolio optimizers: mean-variance and CVaR, under the user's limits.
+
+Built on PyPortfolioOpt (EfficientFrontier, EfficientCVaR) and SciPy (linprog).
+Every function takes plain pandas/numpy inputs, so it can be tested with tiny
+made-up numbers.
+
+Constraints enforced on every solve:
+  * fully invested (weights sum to 1), no shorting;
+  * each holding at or below its maximum weight;
+  * total weight of equity-class holdings at or below the user's cap (Module 1);
+  * optional caps on groups of holdings (for example gold).
+"""
+import math
+from dataclasses import dataclass, field
+from typing import Callable, Dict, List, Optional
+
+import numpy as np
+import pandas as pd
+from pypfopt import EfficientCVaR, EfficientFrontier
+from scipy.optimize import linprog
+
+from app.modules.module2_market_analysis.exceptions import MarketDataError
+
+SOLVER = "CLARABEL"          # accurate interior-point solver, installed with cvxpy
+ZERO_CUTOFF = 1e-5           # weights below this are treated as exactly zero
+CHECK_TOLERANCE = 1e-4       # allowed numerical slack when verifying constraints
+DEFAULT_CVAR_BETA = 0.95
+
+
+class OptimizationError(MarketDataError):
+    status_code = 422
+    error_code = "optimization_failed"
+
+
+@dataclass
+class ConstraintSpec:
+    ids: List[str]
+    max_weights: np.ndarray                  # upper bound per asset (0 to 1)
+    equity_mask: np.ndarray                  # 1.0 where the asset counts toward the equity cap
+    max_equity: float                        # for example 0.5
+    class_masks: Dict[str, np.ndarray] = field(default_factory=dict)
+    class_caps: Dict[str, float] = field(default_factory=dict)
+    min_weights: Optional[np.ndarray] = None  # lower bounds, default 0
+
+    def lower(self) -> np.ndarray:
+        return np.zeros(len(self.ids)) if self.min_weights is None else np.asarray(self.min_weights, float)
+
+    def bounds(self) -> List[tuple]:
+        return list(zip(self.lower().tolist(), np.asarray(self.max_weights, float).tolist()))
+
+
+@dataclass
+class PortfolioStats:
+    expected_return: float
+    volatility: float
+    sharpe: Optional[float]
+    cvar: float                  # average loss in the worst (1 - beta) of periods
+    equity_share: float
+    effective_holdings: float
+    largest_weight: float
+
+
+# ---------- helpers ----------
+
+def _apply_constraints(optimizer, spec: ConstraintSpec) -> None:
+    equity, cap = np.asarray(spec.equity_mask, float), float(spec.max_equity)
+    optimizer.add_constraint(lambda w: equity @ w <= cap)
+    for name, mask in spec.class_masks.items():
+        mask_array, limit = np.asarray(mask, float), float(spec.class_caps[name])
+        optimizer.add_constraint(lambda w, m=mask_array, c=limit: m @ w <= c)
+
+
+def _finish(weights, spec: ConstraintSpec) -> np.ndarray:
+    w = np.asarray(weights, dtype=float).copy()
+    w[w < ZERO_CUTOFF] = 0.0
+    w = np.minimum(w, np.asarray(spec.max_weights, float))
+    verify_constraints(w, spec)
+    return w
+
+
+def verify_constraints(w: np.ndarray, spec: ConstraintSpec) -> None:
+    """Safety net: refuse any answer that breaks a limit (beyond tiny numerical slack)."""
+    if abs(w.sum() - 1.0) > CHECK_TOLERANCE:
+        raise OptimizationError("The optimizer's weights do not add up to 100%.")
+    if (w < -CHECK_TOLERANCE).any() or (w > np.asarray(spec.max_weights, float) + CHECK_TOLERANCE).any():
+        raise OptimizationError("The optimizer broke a holding limit, so the result was rejected.")
+    if float(np.asarray(spec.equity_mask, float) @ w) > spec.max_equity + CHECK_TOLERANCE:
+        raise OptimizationError("The optimizer broke the equity limit, so the result was rejected.")
+    for name, mask in spec.class_masks.items():
+        if float(np.asarray(mask, float) @ w) > spec.class_caps[name] + CHECK_TOLERANCE:
+            raise OptimizationError(f"The optimizer broke the {name} limit, so the result was rejected.")
+
+
+def _solve(build: Callable, spec: ConstraintSpec, run: Callable) -> np.ndarray:
+    try:
+        optimizer = build()
+        _apply_constraints(optimizer, spec)
+        run(optimizer)
+        return _finish(optimizer.weights, spec)
+    except OptimizationError:
+        raise
+    except Exception as exc:  # noqa: BLE001  (solver, infeasible and value errors)
+        raise OptimizationError(
+            "No portfolio satisfies all the limits for this selection "
+            f"({type(exc).__name__}). Add more candidates, especially debt or gold, or relax a limit."
+        )
+
+
+# ---------- mean-variance ----------
+
+def solve_min_variance(mu: pd.Series, cov: pd.DataFrame, spec: ConstraintSpec) -> np.ndarray:
+    return _solve(
+        lambda: EfficientFrontier(mu, cov, weight_bounds=spec.bounds(), solver=SOLVER),
+        spec,
+        lambda ef: ef.min_volatility(),
+    )
+
+
+def solve_target_return(mu: pd.Series, cov: pd.DataFrame, spec: ConstraintSpec, target: float) -> np.ndarray:
+    """Lowest-variance portfolio whose expected return is at least `target`."""
+    return _solve(
+        lambda: EfficientFrontier(mu, cov, weight_bounds=spec.bounds(), solver=SOLVER),
+        spec,
+        lambda ef: ef.efficient_return(target_return=float(target)),
+    )
+
+
+def solve_max_return(mu: pd.Series, spec: ConstraintSpec) -> np.ndarray:
+    """Highest expected return under the limits (a linear program, solved with SciPy)."""
+    n = len(spec.ids)
+    rows = [np.asarray(spec.equity_mask, float)]
+    limits = [float(spec.max_equity)]
+    for name, mask in spec.class_masks.items():
+        rows.append(np.asarray(mask, float))
+        limits.append(float(spec.class_caps[name]))
+    result = linprog(
+        c=-mu.values, A_ub=np.vstack(rows), b_ub=np.array(limits),
+        A_eq=np.ones((1, n)), b_eq=np.array([1.0]), bounds=spec.bounds(), method="highs",
+    )
+    if not result.success:
+        raise OptimizationError(
+            "No portfolio satisfies all the limits for this selection. Add more candidates, "
+            "especially debt or gold, or relax a limit."
+        )
+    return _finish(result.x, spec)
+
+
+# ---------- CVaR ----------
+
+def scenario_returns(returns: pd.DataFrame, mu: pd.Series, periods_per_year: int) -> pd.DataFrame:
+    """Historical scenarios re-centred on our expected-return estimates.
+
+    Keeps the real shape of the ups and downs (fat tails, bad weeks) but replaces the
+    past average with the estimate used for expected return, so a past bull market
+    (for example gold) does not hide that asset's tail risk.
+    """
+    periodic_mu = (1 + mu) ** (1 / periods_per_year) - 1
+    return returns - returns.mean() + periodic_mu.reindex(returns.columns)
+
+
+def solve_min_cvar(mu: pd.Series, scenarios: pd.DataFrame, spec: ConstraintSpec,
+                   beta: float = DEFAULT_CVAR_BETA) -> np.ndarray:
+    return _solve(
+        lambda: EfficientCVaR(mu, scenarios, beta=beta, weight_bounds=spec.bounds(), solver=SOLVER),
+        spec,
+        lambda ec: ec.min_cvar(),
+    )
+
+
+def solve_cvar_target_return(mu: pd.Series, scenarios: pd.DataFrame, spec: ConstraintSpec,
+                             target: float, beta: float = DEFAULT_CVAR_BETA) -> np.ndarray:
+    """Lowest-CVaR portfolio whose expected return is at least `target`."""
+    return _solve(
+        lambda: EfficientCVaR(mu, scenarios, beta=beta, weight_bounds=spec.bounds(), solver=SOLVER),
+        spec,
+        lambda ec: ec.efficient_return(target_return=float(target)),
+    )
+
+
+# ---------- measuring a portfolio ----------
+
+def historical_cvar(portfolio_returns: np.ndarray, beta: float = DEFAULT_CVAR_BETA) -> float:
+    """Average loss in the worst (1 - beta) share of periods, as a positive number.
+
+    Uses the exact scenario formula (a fractional last scenario is included
+    proportionally), the same one the CVaR optimizer minimises.
+    """
+    losses = np.sort(-np.asarray(portfolio_returns, dtype=float))[::-1]
+    tail = (1 - beta) * len(losses)
+    whole = int(math.floor(tail + 1e-9))
+    fraction = tail - whole
+    total = losses[:whole].sum()
+    if fraction > 1e-9 and whole < len(losses):
+        total += fraction * losses[whole]
+    return float(total / tail)
+
+
+def portfolio_stats(weights: np.ndarray, mu: pd.Series, cov: pd.DataFrame,
+                    scenarios: pd.DataFrame, spec: ConstraintSpec, risk_free: float,
+                    beta: float = DEFAULT_CVAR_BETA) -> PortfolioStats:
+    w = np.asarray(weights, dtype=float)
+    expected = float(mu.values @ w)
+    volatility = float(np.sqrt(w @ cov.values @ w))
+    sharpe = (expected - risk_free) / volatility if volatility > 1e-9 else None
+    squares = float((w ** 2).sum())
+    return PortfolioStats(
+        expected_return=expected,
+        volatility=volatility,
+        sharpe=sharpe,
+        cvar=historical_cvar(scenarios.values @ w, beta),
+        equity_share=float(np.asarray(spec.equity_mask, float) @ w),
+        effective_holdings=1.0 / squares if squares > 0 else 0.0,
+        largest_weight=float(w.max()),
+    )
+
+
+def binding_constraints(weights: np.ndarray, spec: ConstraintSpec, tol: float = 1e-4) -> List[str]:
+    """Which limits are touching? Codes: equity_cap, class_cap:<name>, max_weight:<id>."""
+    w = np.asarray(weights, dtype=float)
+    found: List[str] = []
+    if float(np.asarray(spec.equity_mask, float) @ w) >= spec.max_equity - tol:
+        found.append("equity_cap")
+    for name, mask in spec.class_masks.items():
+        if float(np.asarray(mask, float) @ w) >= spec.class_caps[name] - tol:
+            found.append(f"class_cap:{name}")
+    for asset_id, weight, high in zip(spec.ids, w, np.asarray(spec.max_weights, float)):
+        if high > 0 and weight >= high - tol:
+            found.append(f"max_weight:{asset_id}")
+    return found
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module3_portfolio_optimization\optimizer_preview_service.py =====
+"""Step 5: a preview of what the optimizers produce, before the three portfolios are built.
+
+Shows four portfolios under the user's limits: minimum variance, a point halfway along the
+frontier, maximum expected return, and minimum CVaR.
+"""
+from datetime import datetime, timezone
+from typing import Dict, List
+
+import numpy as np
+
+from app.modules.module2_market_analysis.calculations.returns import DAYS_PER_YEAR
+from app.modules.module2_market_analysis.services.history_service import DISCLAIMER
+from app.modules.module3_portfolio_optimization.asset_classes import check_feasibility
+from app.modules.module3_portfolio_optimization.estimates_service import load_estimation_inputs
+from app.modules.module3_portfolio_optimization.estimators import periodic_returns_frame
+from app.modules.module3_portfolio_optimization.optimizers import (
+    DEFAULT_CVAR_BETA,
+    ConstraintSpec,
+    OptimizationError,
+    binding_constraints,
+    portfolio_stats,
+    scenario_returns,
+    solve_max_return,
+    solve_min_cvar,
+    solve_min_variance,
+    solve_target_return,
+)
+from app.modules.module3_portfolio_optimization.schemas import (
+    CandidateCheckRequest,
+    CandidateWindow,
+    OptimizerPreviewResponse,
+    PreviewPortfolio,
+    ProfileLimitsResponse,
+    WeightRow,
+)
+
+HOLDING_THRESHOLD = 0.005   # a weight of at least 0.5% counts as a holding
+MIDPOINT = 0.5
+MIN_SHOWN = 0.0005          # weights below 0.05% are not listed
+
+
+def _pct(value: float) -> float:
+    return round(float(value) * 100, 2)
+
+
+def build_spec(data, max_equity_pct: int) -> ConstraintSpec:
+    by_id = {c.id: c for c in data.candidates}
+    ids = list(data.prices.columns)
+    return ConstraintSpec(
+        ids=ids,
+        max_weights=np.array([by_id[i].max_weight for i in ids]),
+        equity_mask=np.array([1.0 if by_id[i].classification.counts_toward_equity_cap else 0.0 for i in ids]),
+        max_equity=max_equity_pct / 100,
+    )
+
+
+def _readable_constraints(codes: List[str], spec: ConstraintSpec, names: Dict[str, str], max_equity_pct: int) -> List[str]:
+    out = []
+    for code in codes:
+        if code == "equity_cap":
+            out.append(f"Equity total is at your {max_equity_pct}% limit")
+        elif code.startswith("class_cap:"):
+            out.append(f"Total {code.split(':', 1)[1]} is at its group limit")
+        elif code.startswith("max_weight:"):
+            asset_id = code.split(":", 1)[1]
+            limit = spec.max_weights[spec.ids.index(asset_id)]
+            out.append(f"{names[asset_id]} is at its maximum weight ({limit * 100:.0f}%)")
+    return out
+
+
+def build_preview(
+    limits: ProfileLimitsResponse, request: CandidateCheckRequest, historical_weight: float
+) -> OptimizerPreviewResponse:
+    inputs = load_estimation_inputs(request, historical_weight)
+    data, tables, risk_free = inputs.data, inputs.tables, inputs.risk_free
+    prices, ppy = data.prices, data.periods_per_year
+    ids = list(prices.columns)
+    names = {c.id: c.loaded.metadata.name for c in data.candidates}
+    classes = {c.id: c.classification.asset_class for c in data.candidates}
+
+    feasibility = check_feasibility(
+        limits.max_equity_pct,
+        [(c.classification.counts_toward_equity_cap, c.max_weight) for c in data.candidates],
+    )
+    if not feasibility["feasible"]:
+        raise OptimizationError(
+            f"Under your {limits.max_equity_pct}% equity limit this selection can hold at most "
+            f"{feasibility['max_investable_pct']}% of the money. Add at least "
+            f"{feasibility['extra_non_equity_candidates_needed']} more non-equity candidate(s), such as "
+            "a debt or liquid fund, or a gold ETF."
+        )
+
+    mu, cov = tables.blended, tables.shrunk_cov
+    spec = build_spec(data, limits.max_equity_pct)
+    scenarios = scenario_returns(periodic_returns_frame(prices), mu, ppy)
+
+    w_min = solve_min_variance(mu, cov, spec)
+    w_max = solve_max_return(mu, spec)
+    r_min, r_max = float(mu.values @ w_min), float(mu.values @ w_max)
+    if r_max - r_min > 1e-6:
+        w_mid = solve_target_return(mu, cov, spec, r_min + MIDPOINT * (r_max - r_min))
+    else:
+        w_mid = w_min
+    w_cvar = solve_min_cvar(mu, scenarios, spec, DEFAULT_CVAR_BETA)
+
+    definitions = [
+        ("min_variance", "Lowest risk (minimum variance)", "Mean-variance optimisation", w_min),
+        ("halfway", "Halfway along the frontier", "Mean-variance: lowest variance for a return halfway "
+         "between the minimum-risk and maximum-return portfolios", w_mid),
+        ("max_return", "Highest expected return", "Linear program on expected return only. It ignores "
+         "risk and shows the top end of the range", w_max),
+        ("min_cvar", "Lowest tail risk (minimum CVaR 95%)", "CVaR optimisation on weekly scenarios", w_cvar),
+    ]
+
+    portfolios: List[PreviewPortfolio] = []
+    for key, label, method, w in definitions:
+        stats = portfolio_stats(w, mu, cov, scenarios, spec, risk_free, DEFAULT_CVAR_BETA)
+        order = np.argsort(-w)
+        portfolios.append(
+            PreviewPortfolio(
+                key=key,
+                label=label,
+                method=method,
+                weights=[
+                    WeightRow(id=ids[i], name=names[ids[i]], asset_class=classes[ids[i]],
+                              weight_pct=round(float(w[i]) * 100, 1))
+                    for i in order if w[i] >= MIN_SHOWN
+                ],
+                expected_return_pct=_pct(stats.expected_return),
+                volatility_pct=_pct(stats.volatility),
+                sharpe_ratio=round(stats.sharpe, 2) if stats.sharpe is not None else None,
+                cvar_95_weekly_loss_pct=_pct(stats.cvar),
+                equity_pct=_pct(stats.equity_share),
+                holdings_count=int((w >= HOLDING_THRESHOLD).sum()),
+                effective_holdings=round(stats.effective_holdings, 2),
+                largest_weight_pct=_pct(stats.largest_weight),
+                binding_constraints=_readable_constraints(
+                    binding_constraints(w, spec), spec, names, limits.max_equity_pct),
+            )
+        )
+
+    warnings = list(data.warnings)
+    warnings.append(
+        "This is a PREVIEW of the optimizers, not a recommendation. Expected returns are estimates "
+        "from past data, not forecasts."
+    )
+    gold_weight = max(
+        (sum(r.weight_pct for r in p.weights if r.asset_class in ("gold", "commodity")) for p in portfolios),
+        default=0.0,
+    )
+    if gold_weight > 25:
+        warnings.append(
+            f"Gold and commodities reach {gold_weight:.0f}% in at least one portfolio, because they had the "
+            "best past results. Without a limit on gold, an optimizer leans on whichever asset did best "
+            "recently. A group limit for gold will be added when the three portfolios are built."
+        )
+
+    window_start, window_end = prices.index[0], prices.index[-1]
+    return OptimizerPreviewResponse(
+        user_id=limits.user_id,
+        risk_category=limits.risk_category,
+        risk_category_label=limits.risk_category_label,
+        max_equity_pct=limits.max_equity_pct,
+        frequency=data.frequency,
+        periods_per_year=ppy,
+        window=CandidateWindow(
+            requested_period=data.requested_period,
+            start_date=window_start.date().isoformat(),
+            end_date=window_end.date().isoformat(),
+            aligned_points=len(prices),
+            return_observations=len(prices) - 1,
+            history_years=round((window_end - window_start).days / DAYS_PER_YEAR, 2),
+            limited_by=data.limited_by,
+        ),
+        historical_weight=historical_weight,
+        risk_free_rate_pct=_pct(risk_free),
+        constraints=[
+            "Fully invested (weights add to 100%), no shorting",
+            "Each holding at or below its maximum weight (35% single company or trust, 60% fund or ETF)",
+            f"Equity total at most {limits.max_equity_pct}% (your Module 1 risk profile)",
+        ],
+        portfolios=portfolios,
+        warnings=warnings,
+        methodology=[
+            "Expected returns: the blended estimate from Step 4 (historical and CAPM). Risk: the "
+            "Ledoit-Wolf shrinkage covariance from Step 4.",
+            "Minimum variance and the halfway portfolio use mean-variance optimisation (PyPortfolioOpt). "
+            "Maximum return is a linear program (SciPy). Minimum CVaR uses PyPortfolioOpt's CVaR optimiser.",
+            "The halfway portfolio has the lowest variance among portfolios whose expected return is halfway "
+            "between the minimum-variance portfolio and the maximum-return portfolio.",
+            f"CVaR 95% = the average loss in the worst 5% of {data.frequency} periods. Scenarios are the real "
+            "historical returns re-centred on the expected-return estimates, so a past bull market does not "
+            "hide an asset's tail risk.",
+            "Weights below 0.05% are not listed. A holding is counted when its weight is at least 0.5%. "
+            "effective_holdings = 1 / (sum of squared weights), a measure of diversification.",
+            "Every portfolio is checked against the limits after solving. A result that breaks a limit is rejected.",
+        ],
+        retrieved_at=datetime.now(timezone.utc).isoformat(),
+        disclaimer=DISCLAIMER,
+    )
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module3_portfolio_optimization\portfolio_builder.py =====
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module3_portfolio_optimization\profile_bridge.py =====
+"""Reads the user's latest Module 1 profile and turns it into portfolio limits.
+
+Module 3 only READS Module 1's saved data. It never changes it.
+"""
+from typing import Optional
+
+from fastapi import HTTPException
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.database.models import InvestorProfile
+from app.modules.module1_investor_profiling.risk_engine import CATEGORY_LABEL, MAX_EQUITY_PCT
+from app.modules.module3_portfolio_optimization.schemas import (
+    CodeLabelOut,
+    ProfileLimitsResponse,
+)
+
+
+def _code_label(item) -> Optional[CodeLabelOut]:
+    if isinstance(item, dict) and "code" in item and "label" in item:
+        return CodeLabelOut(code=item["code"], label=item["label"])
+    return None
+
+
+def load_profile_limits(db: Session, user_id: str) -> ProfileLimitsResponse:
+    row = db.scalar(
+        select(InvestorProfile)
+        .where(InvestorProfile.user_id == user_id)
+        .order_by(InvestorProfile.version.desc())
+    )
+    if row is None:
+        raise HTTPException(
+            404,
+            detail={
+                "error_code": "profile_not_found",
+                "message": "No investor profile was found for this user. Complete the "
+                           "risk questionnaire (Module 1) first.",
+            },
+        )
+
+    result = row.result or {}
+    category = row.risk_category
+    # If an old profile lacks the field, fall back to the cap table (and to the
+    # lowest cap if the category is unknown): never allow more risk than intended.
+    fallback = MAX_EQUITY_PCT.get(category, min(MAX_EQUITY_PCT.values()))
+    max_equity = int(result.get("max_equity_pct", fallback))
+    summary = result.get("profile_summary") or {}
+    budget = result.get("investment_budget_inr")
+
+    notes = [
+        f"Your risk profile allows at most {max_equity}% in equity, so at least "
+        f"{100 - max_equity}% of any portfolio must be in non-equity holdings such as "
+        "debt funds, liquid funds or gold.",
+        "This limit applies to all three portfolios. It comes from your questionnaire "
+        "and cannot be changed by the optimizer.",
+    ]
+
+    return ProfileLimitsResponse(
+        user_id=user_id,
+        profile_id=row.id,
+        profile_version=row.version,
+        scoring_version=row.scoring_version,
+        risk_category=category,
+        risk_category_label=CATEGORY_LABEL.get(category, category),
+        max_equity_pct=max_equity,
+        min_non_equity_pct=100 - max_equity,
+        investment_budget_inr=float(budget) if budget is not None else None,
+        investment_horizon=_code_label(summary.get("investment_horizon")),
+        risk_attitude=_code_label(summary.get("risk_attitude")),
+        profile_created_at=row.created_at,
+        notes=notes,
+    )
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module3_portfolio_optimization\routes.py =====
+import logging
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query
+from sqlalchemy.orm import Session
+
+from app.core.security import resolve_user_id
+from app.database.connection import get_db
+from app.modules.module2_market_analysis.exceptions import MarketDataError
+from app.modules.module3_portfolio_optimization.candidate_service import check_candidates
+from app.modules.module3_portfolio_optimization.estimates_service import build_estimates
+from app.modules.module3_portfolio_optimization.estimators import DEFAULT_HISTORICAL_WEIGHT
+from app.modules.module3_portfolio_optimization.optimizer_preview_service import build_preview
+from app.modules.module3_portfolio_optimization.profile_bridge import load_profile_limits
+from app.modules.module3_portfolio_optimization.schemas import (
+    CandidateCheckRequest,
+    CandidateCheckResponse,
+    EstimatesResponse,
+    OptimizerPreviewResponse,
+    ProfileLimitsResponse,
+)
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(
+    prefix="/api/v1/portfolio",
+    tags=["Module 3 - Portfolio Optimization"],
+)
+
+
+def _http_error(exc: MarketDataError) -> HTTPException:
+    return HTTPException(
+        status_code=exc.status_code,
+        detail={"error_code": exc.error_code, "message": exc.message},
+    )
+
+
+def _unexpected_error() -> HTTPException:
+    return HTTPException(
+        status_code=500,
+        detail={
+            "error_code": "internal_error",
+            "message": "Something went wrong on the server. Please try again later.",
+        },
+    )
+
+
+@router.get(
+    "/constraints",
+    response_model=ProfileLimitsResponse,
+    summary="Portfolio limits from the user's risk profile (Module 1)",
+)
+def get_constraints(
+    user_id: str | None = Query(default=None, description="Required in dev auth mode"),
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    """The user's risk category, maximum equity share and default budget, read from
+    their latest saved Module 1 profile. Module 3 applies these limits to every
+    portfolio it builds."""
+    uid = resolve_user_id(user_id, authorization)
+    return load_profile_limits(db, uid)
+
+
+@router.post(
+    "/candidates/check",
+    response_model=CandidateCheckResponse,
+    summary="Check a set of candidate investments before optimizing",
+)
+def check_candidate_set(
+    payload: CandidateCheckRequest,
+    user_id: str | None = Query(default=None, description="Required in dev auth mode"),
+    authorization: str | None = Header(default=None),
+    db: Session = Depends(get_db),
+):
+    """Loads each candidate's history through Module 2, classifies it (equity, debt, gold,
+    commodity), shows its weight limit, and checks whether the selection can satisfy the
+    user's equity cap."""
+    uid = resolve_user_id(user_id, authorization)
+    limits = load_profile_limits(db, uid)
+    try:
+        return check_candidates(limits, payload)
+    except MarketDataError as exc:
+        raise _http_error(exc)
+    except HTTPException:
+        raise
+    except Exception:  # noqa: BLE001
+        logger.exception("Unexpected error in /candidates/check")
+        raise _unexpected_error()
+
+
+@router.post(
+    "/estimates",
+    response_model=EstimatesResponse,
+    summary="Expected returns and risk estimates (before optimizing)",
+)
+def estimates(
+    payload: CandidateCheckRequest,
+    historical_weight: float = Query(
+        DEFAULT_HISTORICAL_WEIGHT, ge=0.0, le=1.0,
+        description="Share of the historical estimate in the blend (0 to 1)",
+    ),
+):
+    """The numbers the optimizer will use: historical, CAPM and blended expected returns
+    (estimates from past data, not forecasts), betas against the Nifty 50, volatilities and a
+    shrunk correlation matrix. Nothing is optimized here."""
+    try:
+        return build_estimates(payload, historical_weight)
+    except MarketDataError as exc:
+        raise _http_error(exc)
+    except Exception:  # noqa: BLE001
+        logger.exception("Unexpected error in /estimates")
+        raise _unexpected_error()
+    
+    
+
+@router.post(
+    "/optimizer-preview",
+    response_model=OptimizerPreviewResponse,
+    summary="Preview of the optimizers under the user's limits (before the three portfolios)",
+)
+def optimizer_preview(
+    payload: CandidateCheckRequest,
+    user_id: str | None = Query(default=None, description="Required in dev auth mode"),
+    authorization: str | None = Header(default=None),
+    historical_weight: float = Query(
+        DEFAULT_HISTORICAL_WEIGHT, ge=0.0, le=1.0,
+        description="Share of the historical estimate in the blend (0 to 1)",
+    ),
+    db: Session = Depends(get_db),
+):
+    """Four portfolios built by the optimizers under the user's Module 1 limits: minimum
+    variance, a halfway point, maximum expected return and minimum CVaR. A preview of the
+    machinery, not the final three portfolios."""
+    uid = resolve_user_id(user_id, authorization)
+    limits = load_profile_limits(db, uid)
+    try:
+        return build_preview(limits, payload, historical_weight)
+    except MarketDataError as exc:
+        raise _http_error(exc)
+    except HTTPException:
+        raise
+    except Exception:  # noqa: BLE001
+        logger.exception("Unexpected error in /optimizer-preview")
+        raise _unexpected_error()
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module3_portfolio_optimization\schemas.py =====
+"""Request/response shapes for Module 3 (Portfolio Optimization)."""
+from datetime import datetime
+from typing import List, Optional, Union
+
+from pydantic import BaseModel, Field
+
+from app.modules.module2_market_analysis.schemas import AssetType, SeriesKind
+
+
+class CodeLabelOut(BaseModel):
+    code: Union[str, int]
+    label: str
+
+
+class ProfileLimitsResponse(BaseModel):
+    user_id: str
+    profile_id: str
+    profile_version: int
+    scoring_version: str
+    risk_category: str
+    risk_category_label: str
+    max_equity_pct: int
+    min_non_equity_pct: int
+    investment_budget_inr: Optional[float] = None
+    investment_horizon: Optional[CodeLabelOut] = None
+    risk_attitude: Optional[CodeLabelOut] = None
+    profile_created_at: datetime
+    notes: List[str]
+
+
+# ---------- Step 3: candidates ----------
+
+class CandidateRef(BaseModel):
+    asset_type: AssetType
+    symbol: str = Field(
+        min_length=1,
+        max_length=30,
+        pattern=r"^[A-Za-z0-9.\-^=&_]+$",
+        description="Symbol or scheme code, exactly as returned by Module 2 search",
+    )
+
+
+class CandidateCheckRequest(BaseModel):
+    candidates: List[CandidateRef] = Field(min_length=3, max_length=15)
+    period: str = Field(default="5y", description="1y, 3y, 5y, 10y or max")
+    frequency: str = Field(default="weekly", description="daily, weekly or monthly")
+
+    model_config = {
+        "json_schema_extra": {
+            "example": {
+                "candidates": [
+                    {"asset_type": "stock", "symbol": "TCS.NS"},
+                    {"asset_type": "etf", "symbol": "NIFTYBEES.NS"},
+                    {"asset_type": "etf", "symbol": "GOLDBEES.NS"},
+                ],
+                "period": "5y",
+                "frequency": "weekly",
+            }
+        }
+    }
+
+
+class CandidateInfo(BaseModel):
+    id: str = Field(description="asset_type:symbol, used to match this candidate everywhere")
+    identifier: str
+    name: str
+    asset_type: AssetType
+    series_kind: SeriesKind
+    asset_class: str = Field(description="equity, debt, gold or commodity")
+    counts_toward_equity_cap: bool
+    classification_basis: str
+    currency: Optional[str] = None
+    unit: str
+    source: str
+    latest_price: float
+    latest_date: str
+    history_start: str
+    own_history_years: float
+    annualized_return_pct: Optional[float] = Field(
+        default=None, description="CAGR over the common window (price/NAV return). Not a forecast."
+    )
+    annualized_volatility_pct: Optional[float] = None
+    max_weight_pct: float
+    fractional_units: bool = Field(description="True for mutual funds, which can be bought in fractions")
+    notes: List[str]
+
+
+class CandidateWindow(BaseModel):
+    requested_period: str
+    start_date: str
+    end_date: str
+    aligned_points: int
+    return_observations: int
+    history_years: float
+    limited_by: Optional[str] = None
+
+
+class ClassCount(BaseModel):
+    asset_class: str
+    count: int
+    max_total_weight_pct: float
+
+
+class FeasibilityInfo(BaseModel):
+    max_equity_pct: int
+    feasible: bool
+    max_investable_pct: float = Field(description="Most of the money this selection can hold under the limits")
+    extra_non_equity_candidates_needed: int
+    message: str
+
+
+class CandidateCheckResponse(BaseModel):
+    user_id: str
+    risk_category: str
+    risk_category_label: str
+    max_equity_pct: int
+    frequency: str
+    periods_per_year: int
+    window: CandidateWindow
+    candidates: List[CandidateInfo]
+    class_summary: List[ClassCount]
+    feasibility: FeasibilityInfo
+    warnings: List[str]
+    methodology: List[str]
+    retrieved_at: str
+    disclaimer: str
+    
+    # ---------- Step 4: estimates ----------
+
+class MarketProxyInfo(BaseModel):
+    identifier: str
+    name: str
+    annualized_return_pct: float
+    risk_free_rate_pct: float
+    risk_free_source: str
+    market_premium_pct: float = Field(description="Market return minus the risk-free rate")
+
+
+class EstimateRow(BaseModel):
+    id: str
+    name: str
+    asset_class: str
+    historical_return_pct: float = Field(description="Compound annual growth in the window. Not a forecast")
+    beta: float = Field(description="Sensitivity to the Nifty 50: 1 moves with the market, 0 is unrelated")
+    capm_return_pct: float
+    blended_return_pct: float
+    historical_minus_capm_pp: float
+    volatility_pct: float = Field(description="Annualised, from the shrunk covariance")
+    sample_volatility_pct: float
+
+
+class CovarianceInfo(BaseModel):
+    method: str
+    shrinkage_intensity: float
+    ids: List[str]
+    labels: List[str]
+    correlation: List[List[Optional[float]]]
+    note: str
+
+
+class EstimatesResponse(BaseModel):
+    frequency: str
+    periods_per_year: int
+    window: CandidateWindow
+    default_method: str
+    historical_weight: float
+    market: MarketProxyInfo
+    rows: List[EstimateRow]
+    covariance: CovarianceInfo
+    warnings: List[str]
+    methodology: List[str]
+    retrieved_at: str
+    disclaimer: str
+    
+    # ---------- Step 5: optimizer preview ----------
+
+class WeightRow(BaseModel):
+    id: str
+    name: str
+    asset_class: str
+    weight_pct: float
+
+
+class PreviewPortfolio(BaseModel):
+    key: str
+    label: str
+    method: str
+    weights: List[WeightRow]
+    expected_return_pct: float = Field(description="From the blended estimate. Not a forecast")
+    volatility_pct: float
+    sharpe_ratio: Optional[float] = None
+    cvar_95_weekly_loss_pct: float = Field(
+        description="Average loss in the worst 5% of weeks (re-centred scenarios)"
+    )
+    equity_pct: float
+    holdings_count: int
+    effective_holdings: float
+    largest_weight_pct: float
+    binding_constraints: List[str]
+
+
+class OptimizerPreviewResponse(BaseModel):
+    user_id: str
+    risk_category: str
+    risk_category_label: str
+    max_equity_pct: int
+    frequency: str
+    periods_per_year: int
+    window: CandidateWindow
+    historical_weight: float
+    risk_free_rate_pct: float
+    constraints: List[str]
+    portfolios: List[PreviewPortfolio]
+    warnings: List[str]
+    methodology: List[str]
+    retrieved_at: str
+    disclaimer: str
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\app\modules\module3_portfolio_optimization\__init__.py =====
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\tests\test_module3_asset_classes.py =====
+from app.modules.module2_market_analysis.schemas import AssetType
+from app.modules.module3_portfolio_optimization.asset_classes import (
+    DEBT, EQUITY, GOLD, check_feasibility, classify, max_weight_for,
+)
+
+
+def test_stock_is_equity():
+    c = classify(AssetType.STOCK, "Tata Consultancy Services Limited", [])
+    assert c.asset_class == EQUITY and c.counts_toward_equity_cap
+
+
+def test_gold_etf_is_gold():
+    c = classify(AssetType.ETF, "Nippon India ETF Gold BeES", [])
+    assert c.asset_class == GOLD and not c.counts_toward_equity_cap
+
+
+def test_index_etf_defaults_to_equity():
+    assert classify(AssetType.ETF, "Nippon India ETF Nifty 50 BeES", []).asset_class == EQUITY
+
+
+def test_liquid_etf_is_debt():
+    assert classify(AssetType.ETF, "Nippon India ETF Liquid BeES", []).asset_class == DEBT
+
+
+def test_fund_uses_amfi_category():
+    debt = classify(AssetType.MUTUAL_FUND, "Some Fund", ["Category: Debt Schemes - Liquid Fund."])
+    equity = classify(AssetType.MUTUAL_FUND, "Some Fund", ["Category: Equity Schemes - ELSS- Tax Saver Fund."])
+    assert debt.asset_class == DEBT and equity.asset_class == EQUITY
+
+
+def test_hybrid_fund_counts_as_equity():
+    c = classify(AssetType.MUTUAL_FUND, "Some Fund", ["Category: Hybrid Schemes - Balanced Advantage."])
+    assert c.asset_class == EQUITY and c.counts_toward_equity_cap
+
+
+def test_unclear_fund_counts_as_equity():
+    c = classify(AssetType.MUTUAL_FUND, "Mystery Plan", [])
+    assert c.asset_class == EQUITY and "unclear" in c.basis
+
+
+def test_all_equity_selection_is_infeasible_under_50_cap():
+    result = check_feasibility(50, [(True, 0.35)] * 3)
+    assert result["feasible"] is False
+    assert result["max_investable_pct"] == 50.0
+    assert result["extra_non_equity_candidates_needed"] == 1
+
+
+def test_selection_with_debt_is_feasible():
+    result = check_feasibility(50, [(True, 0.35), (True, 0.6), (False, 0.6), (False, 0.6)])
+    assert result["feasible"] is True
+
+
+def test_max_weights_by_type():
+    assert max_weight_for(AssetType.STOCK) == 0.35
+    assert max_weight_for(AssetType.ETF) == 0.60
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\tests\test_module3_estimators.py =====
+import numpy as np
+import pandas as pd
+import pytest
+
+from app.modules.module3_portfolio_optimization.estimators import (
+    align_with_market, annualize, blend, build_tables, capm_expected, compute_betas,
+    historical_returns, periodic_returns_frame, sample_covariance,
+    shrinkage_covariance, to_correlation,
+)
+
+
+def prices_from_returns(returns: pd.DataFrame) -> pd.DataFrame:
+    first = pd.DataFrame([[100.0] * returns.shape[1]], columns=returns.columns,
+                         index=[returns.index[0] - pd.Timedelta(days=7)])
+    return pd.concat([first, (1 + returns).cumprod() * 100])
+
+
+def weekly_noise(n=200, cols=("A", "B", "C"), seed=1):
+    rng = np.random.default_rng(seed)
+    index = pd.date_range("2022-01-07", periods=n, freq="W-FRI")
+    return pd.DataFrame(rng.normal(0.002, 0.02, size=(n, len(cols))), index=index, columns=list(cols))
+
+
+def test_historical_return_of_constant_growth():
+    growth = 0.001
+    index = pd.date_range("2022-01-07", periods=105, freq="W-FRI")
+    prices = pd.DataFrame({"X": 100 * (1 + growth) ** np.arange(105)}, index=index)
+    assert historical_returns(prices, 52)["X"] == pytest.approx((1 + growth) ** 52 - 1, abs=1e-9)
+
+
+def test_annualize_matches_historical_return():
+    returns = weekly_noise(cols=("A",))["A"]
+    prices = prices_from_returns(returns.to_frame())
+    assert annualize(returns, 52) == pytest.approx(historical_returns(prices, 52)["A"], abs=1e-9)
+
+
+def test_betas_of_scaled_copies_of_the_market():
+    market = weekly_noise(cols=("M",))["M"]
+    assets = pd.DataFrame({"double": 2 * market, "half": 0.5 * market, "inverse": -market})
+    betas = compute_betas(assets, market)
+    assert betas["double"] == pytest.approx(2.0)
+    assert betas["half"] == pytest.approx(0.5)
+    assert betas["inverse"] == pytest.approx(-1.0)
+
+
+def test_beta_of_unrelated_noise_is_near_zero():
+    noise = weekly_noise(n=2000, cols=("M", "U"), seed=7)
+    assert abs(compute_betas(noise[["U"]], noise["M"])["U"]) < 0.1
+
+
+def test_constant_market_is_rejected():
+    flat = pd.Series(0.0, index=pd.date_range("2022-01-07", periods=30, freq="W-FRI"))
+    with pytest.raises(ValueError):
+        compute_betas(pd.DataFrame({"A": flat}), flat)
+
+
+def test_capm_numbers():
+    betas = pd.Series({"high": 2.0, "none": 0.0, "half": 0.5})
+    expected = capm_expected(betas, risk_free=0.07, market_return=0.10)
+    assert expected["high"] == pytest.approx(0.13)
+    assert expected["none"] == pytest.approx(0.07)
+    assert expected["half"] == pytest.approx(0.085)
+
+
+def test_blend_numbers_and_limits():
+    historical = pd.Series({"gold": 0.20, "debt": 0.06})
+    model = pd.Series({"gold": 0.07, "debt": 0.07})
+    mixed = blend(historical, model, 0.5)
+    assert mixed["gold"] == pytest.approx(0.135)
+    assert blend(historical, model, 1.0)["gold"] == pytest.approx(0.20)
+    assert blend(historical, model, 0.0)["gold"] == pytest.approx(0.07)
+    with pytest.raises(ValueError):
+        blend(historical, model, 1.5)
+
+
+def test_align_with_market_keeps_common_dates_only():
+    returns = weekly_noise(n=10)
+    market = returns["A"].iloc[2:].copy()
+    assets, mkt = align_with_market(returns[["B", "C"]], market)
+    assert len(assets) == 8 and assets.index.equals(mkt.index)
+
+
+def test_shrinkage_covariance_is_valid():
+    prices = prices_from_returns(weekly_noise(n=260))
+    cov, delta = shrinkage_covariance(prices, 52)
+    assert 0.0 <= delta <= 1.0
+    assert np.allclose(cov.values, cov.values.T)
+    assert np.linalg.eigvalsh(cov.values).min() > -1e-12
+    expected_variance = 52 * 0.02 ** 2   # weekly sd 2% annualised
+    assert np.diag(cov.values) == pytest.approx([expected_variance] * 3, rel=0.35)
+
+
+def test_correlation_has_unit_diagonal():
+    prices = prices_from_returns(weekly_noise(n=260))
+    cov, _ = shrinkage_covariance(prices, 52)
+    corr = to_correlation(cov)
+    assert np.allclose(np.diag(corr.values), 1.0)
+    assert (corr.values <= 1 + 1e-9).all() and (corr.values >= -1 - 1e-9).all()
+
+
+def test_sample_covariance_matches_numpy():
+    returns = weekly_noise(n=260)
+    prices = prices_from_returns(returns)
+    sample = sample_covariance(prices, 52)
+    assert sample.values == pytest.approx(52 * np.cov(returns.values.T, ddof=1), rel=1e-9)
+
+
+def test_build_tables_end_to_end():
+    rng = np.random.default_rng(3)
+    index = pd.date_range("2022-01-07", periods=260, freq="W-FRI")
+    market = pd.Series(rng.normal(0.002, 0.02, 260), index=index)
+    noise = rng.normal(0, 0.003, size=(260, 3))
+    returns = pd.DataFrame({
+        "equity": 1.5 * market + noise[:, 0],
+        "gold": 0.0 * market + rng.normal(0.003, 0.015, 260),
+        "debt": 0.0013 + noise[:, 2] * 0.05,
+    }, index=index)
+    prices = prices_from_returns(returns)
+    market_returns = pd.concat([pd.Series([0.0], index=[prices.index[0]]), market]).iloc[1:]
+    tables = build_tables(prices, market_returns, 52, risk_free=0.07, historical_weight=0.5)
+
+    assert tables.betas["equity"] == pytest.approx(1.5, abs=0.1)
+    assert abs(tables.betas["gold"]) < 0.2
+    expected_equity = 0.07 + tables.betas["equity"] * (tables.market_return - 0.07)
+    assert tables.capm["equity"] == pytest.approx(expected_equity)
+    mid = 0.5 * tables.historical + 0.5 * tables.capm
+    assert tables.blended.values == pytest.approx(mid.values)
+    assert tables.shrunk_cov.shape == (3, 3) and 0 <= tables.shrinkage_intensity <= 1
+    assert tables.observations_used >= 255
+
+
+def test_build_tables_rejects_too_little_overlap():
+    index = pd.date_range("2022-01-07", periods=40, freq="W-FRI")
+    returns = weekly_noise(n=40)
+    prices = prices_from_returns(returns)
+    short_market = pd.Series(0.01, index=index[:5]) + np.arange(5) * 0.001
+    with pytest.raises(ValueError):
+        build_tables(prices, short_market, 52, risk_free=0.07)
+
+
+def test_shrinkage_keeps_each_assets_own_volatility():
+    rng = np.random.default_rng(11)
+    index = pd.date_range("2022-01-07", periods=260, freq="W-FRI")
+    returns = pd.DataFrame({
+        "equity": rng.normal(0.002, 0.02, 260),
+        "gold": rng.normal(0.003, 0.021, 260),
+        "liquid": rng.normal(0.0012, 0.0003, 260),
+    }, index=index)
+    prices = prices_from_returns(returns)
+    shrunk, _ = shrinkage_covariance(prices, 52)
+    sample = sample_covariance(prices, 52)
+    ratio = np.sqrt(np.diag(shrunk.values)) / np.sqrt(np.diag(sample.values))
+    assert ratio == pytest.approx([1.0, 1.0, 1.0], abs=0.1)   # a calm fund must stay calm
+
+===== C:\Users\91982\OneDrive\Desktop\algoridge\tests\test_module3_optimizers.py =====
+import numpy as np
+import pandas as pd
+import pytest
+
+from app.modules.module3_portfolio_optimization.optimizers import (
+    ConstraintSpec, OptimizationError, binding_constraints, historical_cvar, portfolio_stats,
+    scenario_returns, solve_cvar_target_return, solve_max_return, solve_min_cvar,
+    solve_min_variance, solve_target_return, verify_constraints,
+)
+
+IDS = ["EQ", "GOLD", "DEBT"]
+
+
+def cov_of(vols):
+    return pd.DataFrame(np.diag(np.square(vols)), index=IDS, columns=IDS)
+
+
+def spec_of(max_equity=0.5, max_w=(0.6, 0.6, 0.6), class_caps=None):
+    s = ConstraintSpec(ids=IDS, max_weights=np.array(max_w), equity_mask=np.array([1.0, 0.0, 0.0]),
+                       max_equity=max_equity)
+    if class_caps:
+        s.class_masks = {"gold": np.array([0.0, 1.0, 0.0])}
+        s.class_caps = class_caps
+    return s
+
+
+MU = pd.Series([0.12, 0.08, 0.06], index=IDS)
+
+
+def test_two_asset_min_variance_matches_the_formula():
+    cov = pd.DataFrame(np.diag([0.10 ** 2, 0.20 ** 2]), index=["A", "B"], columns=["A", "B"])
+    spec = ConstraintSpec(ids=["A", "B"], max_weights=np.array([1.0, 1.0]),
+                          equity_mask=np.array([0.0, 0.0]), max_equity=1.0)
+    w = solve_min_variance(pd.Series([0.1, 0.1], index=["A", "B"]), cov, spec)
+    assert w == pytest.approx([0.8, 0.2], abs=1e-4)          # w_A = var_B / (var_A + var_B)
+
+
+def test_equity_cap_binds_and_is_reported():
+    w = solve_min_variance(MU, cov_of([0.20, 0.15, 0.02]), spec_of(max_equity=0.10))
+    assert w == pytest.approx([0.10, 0.30, 0.60], abs=1e-3)
+    assert "equity_cap" in binding_constraints(w, spec_of(max_equity=0.10))
+
+
+def test_equity_cap_not_binding_when_loose():
+    w = solve_min_variance(MU, cov_of([0.20, 0.15, 0.02]), spec_of(max_equity=0.50))
+    assert float(w[0]) <= 0.5 + 1e-6
+    assert "equity_cap" not in binding_constraints(w, spec_of(max_equity=0.50))
+
+
+def test_group_cap_on_gold_is_respected():
+    w = solve_min_variance(MU, cov_of([0.20, 0.15, 0.02]),
+                           spec_of(max_equity=0.5, class_caps={"gold": 0.10}))
+    assert float(w[1]) <= 0.10 + 1e-6 and w.sum() == pytest.approx(1.0, abs=1e-6)
+
+
+def test_infeasible_selection_raises_a_clear_error():
+    with pytest.raises(OptimizationError):
+        solve_min_variance(MU, cov_of([0.20, 0.15, 0.02]),
+                           spec_of(max_equity=0.20, class_caps={"gold": 0.10}))
+
+
+def test_max_return_linear_program():
+    w = solve_max_return(MU, spec_of(max_equity=0.5))
+    assert w == pytest.approx([0.5, 0.5, 0.0], abs=1e-6)
+    assert float(MU.values @ w) == pytest.approx(0.10)
+
+
+def test_max_return_respects_group_cap():
+    w = solve_max_return(MU, spec_of(max_equity=0.5, class_caps={"gold": 0.2}))
+    assert w == pytest.approx([0.5, 0.2, 0.3], abs=1e-6)
+
+
+def test_target_return_sits_between_the_extremes():
+    cov = cov_of([0.20, 0.15, 0.02])
+    spec = spec_of(max_equity=0.5)
+    low, high = solve_min_variance(MU, cov, spec), solve_max_return(MU, spec)
+    target = 0.5 * (float(MU.values @ low) + float(MU.values @ high))
+    mid = solve_target_return(MU, cov, spec, target)
+    assert float(MU.values @ mid) >= target - 1e-6
+
+    def vol(w):
+        return float(np.sqrt(w @ cov.values @ w))
+
+    assert vol(low) - 1e-9 <= vol(mid) <= vol(high) + 1e-9
+
+
+def make_scenarios(seed=0, n=260):
+    rng = np.random.default_rng(seed)
+    eq = rng.normal(0.002, 0.02, n)
+    gold = rng.normal(0.002, 0.012, n)
+    gold[rng.choice(n, 8, replace=False)] -= 0.08          # fat left tail
+    debt = rng.normal(0.001, 0.0005, n)
+    return pd.DataFrame({"EQ": eq, "GOLD": gold, "DEBT": debt})
+
+
+def test_min_cvar_beats_min_variance_on_tail_risk():
+    sc = make_scenarios()
+    cov = sc.cov() * 52
+    spec = spec_of(max_equity=0.5)
+    w_var, w_cvar = solve_min_variance(MU, cov, spec), solve_min_cvar(MU, sc, spec)
+    assert historical_cvar(sc.values @ w_cvar) <= historical_cvar(sc.values @ w_var) + 1e-9
+    verify_constraints(w_cvar, spec)
+
+
+def test_cvar_target_return_meets_the_target():
+    sc = make_scenarios()
+    spec = spec_of(max_equity=0.5)
+    w = solve_cvar_target_return(MU, sc, spec, target=0.08)
+    assert float(MU.values @ w) >= 0.08 - 1e-6 and float(w[0]) <= 0.5 + 1e-6
+
+
+def test_historical_cvar_by_hand():
+    r = np.array([-0.10, -0.06] + [0.01 + 0.001 * i for i in range(18)])
+    assert historical_cvar(r, beta=0.90) == pytest.approx(0.08)      # tail = 2 scenarios
+    assert historical_cvar(r, beta=0.95) == pytest.approx(0.10)      # tail = 1 scenario
+    r30 = np.array([-0.10, -0.06, -0.02] + [0.02] * 27)
+    assert historical_cvar(r30, beta=0.95) == pytest.approx((0.10 + 0.5 * 0.06) / 1.5)   # tail = 1.5
+
+
+def test_scenarios_are_recentred_on_the_estimates():
+    sc = make_scenarios()
+    centred = scenario_returns(sc, MU, 52)
+    expected = (1 + MU) ** (1 / 52) - 1
+    assert centred.mean().values == pytest.approx(expected.values, abs=1e-12)
+    assert (centred - centred.mean()).values == pytest.approx((sc - sc.mean()).values)
+
+
+def test_portfolio_stats_and_effective_holdings():
+    cov = cov_of([0.20, 0.15, 0.02])
+    sc = make_scenarios()
+    spec = spec_of()
+    w = np.array([0.5, 0.25, 0.25])
+    s = portfolio_stats(w, MU, cov, sc, spec, risk_free=0.07)
+    assert s.expected_return == pytest.approx(0.5 * 0.12 + 0.25 * 0.08 + 0.25 * 0.06)
+    assert s.volatility == pytest.approx(float(np.sqrt(w @ cov.values @ w)))
+    assert s.effective_holdings == pytest.approx(1 / (0.25 + 0.0625 + 0.0625))
+    assert s.equity_share == pytest.approx(0.5) and s.largest_weight == pytest.approx(0.5)
+
+
+def test_verify_constraints_rejects_a_bad_answer():
+    with pytest.raises(OptimizationError):
+        verify_constraints(np.array([0.9, 0.1, 0.0]), spec_of(max_equity=0.5))
+
+===== scripts\check_portfolio_libs.py =====
+"""Checks that PyPortfolioOpt, cvxpy and SciPy work together on this machine."""
+import numpy as np
+import pandas as pd
+
+import cvxpy
+import scipy
+import pypfopt
+from pypfopt import EfficientCVaR, EfficientFrontier, expected_returns, risk_models
+
+print("versions: pypfopt", pypfopt.__version__, "| cvxpy", cvxpy.__version__,
+      "| scipy", scipy.__version__, "| numpy", np.__version__, "| pandas", pd.__version__)
+print("solvers:", cvxpy.installed_solvers())
+
+rng = np.random.default_rng(0)
+days = pd.bdate_range("2023-01-02", periods=500)
+returns = pd.DataFrame(
+    rng.normal([0.0004, 0.0003, 0.0001, 0.0005], [0.012, 0.010, 0.002, 0.015], size=(500, 4)),
+    index=days, columns=["EQ1", "EQ2", "DEBT", "GROWTH"],
+)
+prices = (1 + returns).cumprod() * 100
+
+mu = expected_returns.mean_historical_return(prices)
+cov = risk_models.CovarianceShrinkage(prices).ledoit_wolf()
+
+ef = EfficientFrontier(mu, cov, weight_bounds=(0, 0.6))
+ef.min_volatility()
+print("min-volatility weights:", dict(ef.clean_weights()))
+print("performance (return, volatility, Sharpe):", ef.portfolio_performance(risk_free_rate=0.07))
+
+ec = EfficientCVaR(mu, returns, weight_bounds=(0, 0.6), beta=0.95)
+ec.min_cvar()
+print("min-CVaR weights:", dict(ec.clean_weights()))
+print("performance (return, CVaR):", ec.portfolio_performance())
+print("OK: all libraries work together")
+
+===== app\core\security.py =====
+from fastapi import HTTPException
+
+from app.core.config import settings
+
+
+def resolve_user_id(claimed_user_id: str | None, authorization: str | None) -> str:
+    """Return the user's id.
+
+    dev mode:    trust the user_id sent by the client (development only).
+    google mode: verify the Google ID token in 'Authorization: Bearer <token>'
+                 and use its 'sub' claim as the user id.
+    """
+    if settings.AUTH_MODE != "google":
+        if not claimed_user_id:
+            raise HTTPException(400, "user_id is required in dev auth mode")
+        return claimed_user_id
+
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(401, "Missing Google ID token")
+    token = authorization.removeprefix("Bearer ").strip()
+
+    from google.auth.exceptions import TransportError
+    from google.auth.transport import requests as google_requests
+    from google.oauth2 import id_token
+
+    try:
+        info = id_token.verify_oauth2_token(
+            token, google_requests.Request(), settings.GOOGLE_CLIENT_ID)
+    except TransportError:
+        raise HTTPException(503, "Could not reach Google to verify the token. Try again.")
+    except ValueError:
+        raise HTTPException(401, "Invalid Google ID token")
+
+    user_id = info["sub"]
+    if claimed_user_id and claimed_user_id != user_id:
+        raise HTTPException(403, "You can only access your own profile")
+    return user_id
+
+===== app\database\models.py =====
+import uuid
+from datetime import datetime, timezone
+
+from sqlalchemy import JSON, DateTime, Float, Integer, String
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.database.connection import Base
+
+
+class InvestorProfile(Base):
+    """One row per questionnaire submission. Old versions are kept."""
+    __tablename__ = "investor_profiles"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True,
+                                    default=lambda: str(uuid.uuid4()))
+    user_id: Mapped[str] = mapped_column(String(128), index=True)
+    version: Mapped[int] = mapped_column(Integer)
+    answers: Mapped[dict] = mapped_column(JSON)       # what the user submitted
+    result: Mapped[dict] = mapped_column(JSON)        # full engine result + explanation
+    risk_category: Mapped[str] = mapped_column(String(10), index=True)  # for Modules 3-4
+    score_raw: Mapped[float] = mapped_column(Float)
+    scoring_version: Mapped[str] = mapped_column(String(32))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, default=lambda: datetime.now(timezone.utc))
+
+===== app\modules\module1_investor_profiling\risk_engine.py =====
+"""Python risk scoring engine (Module 1).
+
+This file alone decides the score, the caps and the final category.
+Neither Flutter nor the LLM can change them.
+"""
+
+SCORING_VERSION = "v1-heuristic"
+
+CATEGORIES = ["low", "medium", "high"]
+CATEGORY_LABEL = {"low": "Low Risk", "medium": "Medium Risk", "high": "High Risk"}
+MAX_EQUITY_PCT = {"low": 20, "medium": 50, "high": 80}  # used later by Module 3
+
+LOW_MAX = 35             # 0-35   -> low
+MEDIUM_MAX = 65          # 36-65  -> medium, 66+ -> high
+BUDGET_TO_INCOME_CAP = 0.5
+CONTRADICTION_GAP = 0.6
+
+# Display options: (value sent by Flutter, label shown to the user)
+OPTIONS = {
+    "employment_type": [("student", "Student"), ("salaried", "Salaried"),
+                        ("self_employed", "Self-employed or business"), ("retired", "Retired")],
+    "monthly_income": [("under_25k", "Under â‚¹25k"), ("25k_50k", "â‚¹25-50k"),
+                       ("50k_1l", "â‚¹50k-1L"), ("1l_2l", "â‚¹1-2L"), ("above_2l", "Above â‚¹2L")],
+    "emergency_fund": [("none", "None"), ("under_3m", "Under 3 months"),
+                       ("3_6m", "3-6 months"), ("over_6m", "Over 6 months")],
+    "loan_status": [("none", "None"), ("small", "Small (under 20%)"),
+                    ("moderate", "Moderate (20-40%)"), ("heavy", "Heavy (over 40%)")],
+    "financial_goal": [("long_term_wealth", "Build long-term wealth"), ("retirement", "Retirement"),
+                       ("house_or_car", "Buy a house or car"),
+                       ("child_education", "Child's education"),
+                       ("short_term_savings", "Short-term savings")],
+    "investment_duration": [("under_1", "Under 1 year"), ("1_3", "1-3 years"),
+                            ("3_5", "3-5 years"), ("5_10", "5-10 years"), ("over_10", "10+ years")],
+    "market_reaction": [("sell_all", "Sell everything"), ("sell_some", "Sell some"),
+                        ("hold", "Hold and wait"), ("buy_more", "Buy more")],
+    "acceptable_loss": [(5, "5%"), (10, "10%"), (20, "20%"), (30, "30% or more")],
+    "investment_experience": [("never", "Never"), ("fd_only", "FD or savings only"),
+                              ("mutual_funds_gold", "Mutual funds or gold"), ("stocks", "Stocks")],
+}
+
+EXPERIENCE_SUMMARY_LABEL = {"never": "Never invested", "fd_only": "FD or savings only",
+                            "mutual_funds_gold": "Mutual funds or gold", "stocks": "Stocks"}
+ATTITUDE_LABEL = {"low": "Low", "moderate": "Moderate", "high": "High"}
+
+# ---- Scoring tables (initial heuristic weights, not validated standards) ----
+AGE_BANDS = [(25, 5), (35, 4), (45, 3), (60, 2), (80, 1)]  # (max age, score)
+EMPLOYMENT = {"salaried": 5, "self_employed": 4, "student": 2, "retired": 1}
+DEPENDENTS = {0: 5, 1: 4, 2: 3, 3: 2, 4: 1}  # 4 means "4 or more"
+INCOME = {"under_25k": 1, "25k_50k": 3, "50k_1l": 5, "1l_2l": 8, "above_2l": 10}
+EMERGENCY_FUND = {"none": 0, "under_3m": 3, "3_6m": 7, "over_6m": 10}
+LOANS = {"none": 10, "small": 7, "moderate": 4, "heavy": 1}
+GOAL = {"long_term_wealth": 5, "retirement": 4, "house_or_car": 3,
+        "child_education": 4, "short_term_savings": 1}
+DURATION = {"under_1": 1, "1_3": 3, "3_5": 5, "5_10": 8, "over_10": 10}
+MARKET_REACTION = {"sell_all": 0, "sell_some": 5, "hold": 13, "buy_more": 20}
+ACCEPTABLE_LOSS = {5: 2, 10: 6, 20: 11, 30: 15}
+EXPERIENCE = {"never": 0, "fd_only": 1, "mutual_funds_gold": 3, "stocks": 5}
+
+MAX_SCORES = {
+    "age": 5, "employment": 5, "dependents": 5, "income": 10, "emergency_fund": 10,
+    "loans": 10, "goal": 5, "duration": 10, "market_reaction": 20,
+    "acceptable_loss": 15, "experience": 5,
+}  # sums to 100
+
+# Income range midpoint (Rs per month), only for the budget-to-income ratio
+INCOME_MIDPOINT = {"under_25k": 15_000, "25k_50k": 37_500, "50k_1l": 75_000,
+                   "1l_2l": 150_000, "above_2l": 250_000}
+
+# (code, maximum category, reason shown to the user, condition(answers, ratio))
+CAP_RULES = [
+    ("sell_all_reaction", "low",
+     "You said you would sell everything if your investments fell sharply.",
+     lambda a, r: a["market_reaction"] == "sell_all"),
+    ("max_loss_5_pct", "low",
+     "You can accept a loss of only about 5% in a bad year.",
+     lambda a, r: a["acceptable_loss"] == 5),
+    ("horizon_under_1_year", "low",
+     "You need the money in under a year.",
+     lambda a, r: a["investment_duration"] == "under_1"),
+    ("goal_short_term", "low",
+     "Your goal is short-term savings.",
+     lambda a, r: a["financial_goal"] == "short_term_savings"),
+    ("horizon_1_3_years", "medium",
+     "You need the money within 1 to 3 years.",
+     lambda a, r: a["investment_duration"] == "1_3"),
+    ("no_emergency_fund", "medium",
+     "You reported having no emergency fund.",
+     lambda a, r: a["emergency_fund"] == "none"),
+    ("heavy_debt", "medium",
+     "Your loan or EMI burden is heavy.",
+     lambda a, r: a["loan_status"] == "heavy"),
+    ("budget_over_half_income", "medium",
+     "The amount you want to invest is more than half of your yearly income.",
+     lambda a, r: r > BUDGET_TO_INCOME_CAP),
+]
+
+
+def option_label(field: str, code) -> str:
+    return dict(OPTIONS[field])[code]
+
+
+def _age_score(age: int) -> int:
+    for max_age, score in AGE_BANDS:
+        if age <= max_age:
+            return score
+    return AGE_BANDS[-1][1]
+
+
+def _category_from_score(score: float) -> str:
+    if score <= LOW_MAX:
+        return "low"
+    if score <= MEDIUM_MAX:
+        return "medium"
+    return "high"
+
+
+def assess(a: dict) -> dict:
+    """a = questionnaire answers. Returns the full risk assessment (no explanation)."""
+    breakdown = {
+        "age": _age_score(a["age"]),
+        "employment": EMPLOYMENT[a["employment_type"]],
+        "dependents": DEPENDENTS[min(a["dependents"], 4)],
+        "income": INCOME[a["monthly_income"]],
+        "emergency_fund": EMERGENCY_FUND[a["emergency_fund"]],
+        "loans": LOANS[a["loan_status"]],
+        "goal": GOAL[a["financial_goal"]],
+        "duration": DURATION[a["investment_duration"]],
+        "market_reaction": MARKET_REACTION[a["market_reaction"]],
+        "acceptable_loss": ACCEPTABLE_LOSS[a["acceptable_loss"]],
+        "experience": EXPERIENCE[a["investment_experience"]],
+    }
+
+    # Q10 vs Q11 contradiction: use the more cautious of the two
+    flags = []
+    r_max, l_max = MAX_SCORES["market_reaction"], MAX_SCORES["acceptable_loss"]
+    r_frac = breakdown["market_reaction"] / r_max
+    l_frac = breakdown["acceptable_loss"] / l_max
+    if abs(r_frac - l_frac) > CONTRADICTION_GAP:
+        low = min(r_frac, l_frac)
+        breakdown["market_reaction"] = round(low * r_max, 1)
+        breakdown["acceptable_loss"] = round(low * l_max, 1)
+        flags.append({
+            "code": "inconsistent_risk_answers",
+            "message": ("Your answers about market falls and acceptable loss point in "
+                        "different directions, so the more cautious one was used."),
+        })
+
+    score_raw = round(sum(breakdown.values()), 1)
+    if score_raw == int(score_raw):
+        score_raw = int(score_raw)
+    score_category = _category_from_score(score_raw)
+
+    ratio = a["investment_budget"] / (INCOME_MIDPOINT[a["monthly_income"]] * 12)
+
+    # Only caps that actually lower the category are reported
+    score_idx = CATEGORIES.index(score_category)
+    binding = [(code, cat, reason) for code, cat, reason, cond in CAP_RULES
+               if cond(a, ratio) and CATEGORIES.index(cat) < score_idx]
+    final_idx = min([CATEGORIES.index(cat) for _, cat, _ in binding] + [score_idx])
+    risk_category = CATEGORIES[final_idx]
+
+    # Risk attitude = average of the Q10 and Q11 scores as a fraction of their maximum
+    attitude_frac = (breakdown["market_reaction"] / r_max + breakdown["acceptable_loss"] / l_max) / 2
+    attitude = "high" if attitude_frac >= 0.7 else "moderate" if attitude_frac >= 0.4 else "low"
+
+    return {
+        "scoring_version": SCORING_VERSION,
+        "score_raw": score_raw,
+        "score_category": score_category,
+        "score_category_label": CATEGORY_LABEL[score_category],
+        "risk_category": risk_category,
+        "risk_category_label": CATEGORY_LABEL[risk_category],
+        "caps_applied": [{"code": c, "maximum_category": cat, "reason": why}
+                         for c, cat, why in binding],
+        "flags": flags,
+        "investment_budget_inr": a["investment_budget"],
+        "budget_to_annual_income_ratio": round(ratio, 3),
+        "profile_summary": {
+            "investment_horizon": {
+                "code": a["investment_duration"],
+                "label": option_label("investment_duration", a["investment_duration"])},
+            "investment_experience": {
+                "code": a["investment_experience"],
+                "label": EXPERIENCE_SUMMARY_LABEL[a["investment_experience"]]},
+            "risk_attitude": {"code": attitude, "label": ATTITUDE_LABEL[attitude]},
+        },
+        "breakdown": breakdown,
+        "max_equity_pct": MAX_EQUITY_PCT[risk_category],
+    }
+
+===== app\modules\module1_investor_profiling\schemas.py =====
+from datetime import datetime
+from typing import Literal, Optional, Union
+
+from pydantic import BaseModel, Field
+
+
+class ProfileRequest(BaseModel):
+    # Dev auth mode: required. Google auth mode: ignored/optional (taken from the token).
+    user_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
+
+    age: int = Field(ge=18, le=80)
+    employment_type: Literal["student", "salaried", "self_employed", "retired"]
+    dependents: int = Field(ge=0, le=10)
+    monthly_income: Literal["under_25k", "25k_50k", "50k_1l", "1l_2l", "above_2l"]
+    emergency_fund: Literal["none", "under_3m", "3_6m", "over_6m"]
+    loan_status: Literal["none", "small", "moderate", "heavy"]
+    investment_budget: float = Field(ge=1000)
+    financial_goal: Literal["long_term_wealth", "retirement", "house_or_car",
+                            "child_education", "short_term_savings"]
+    investment_duration: Literal["under_1", "1_3", "3_5", "5_10", "over_10"]
+    market_reaction: Literal["sell_all", "sell_some", "hold", "buy_more"]
+    acceptable_loss: Literal[5, 10, 20, 30]
+    investment_experience: Literal["never", "fd_only", "mutual_funds_gold", "stocks"]
+
+
+class CapOut(BaseModel):
+    code: str
+    maximum_category: str
+    reason: str
+
+
+class FlagOut(BaseModel):
+    code: str
+    message: str
+
+
+class CodeLabel(BaseModel):
+    code: Union[str, int]
+    label: str
+
+
+class ProfileSummary(BaseModel):
+    investment_horizon: CodeLabel
+    investment_experience: CodeLabel
+    risk_attitude: CodeLabel
+
+
+class ProfileResponse(BaseModel):
+    profile_id: str
+    version: int
+    scoring_version: str
+    score_raw: Union[int, float]
+    score_category: str
+    score_category_label: str
+    risk_category: str
+    risk_category_label: str
+    caps_applied: list[CapOut]
+    flags: list[FlagOut]
+    explanation: str
+    explanation_source: str          # "template" or "llm"
+    investment_budget_inr: float
+    budget_to_annual_income_ratio: float
+    profile_summary: ProfileSummary
+    breakdown: dict[str, Union[int, float]]
+    max_equity_pct: int
+    answers: dict
+    created_at: datetime
+
+
+class OptionItem(BaseModel):
+    value: Union[str, int]
+    label: str
+
+===== app\modules\module2_market_analysis\schemas.py =====
+"""Pydantic schemas for Module 2 (request/response shapes seen in Swagger)."""
+from enum import Enum
+from typing import List, Optional
+
+from pydantic import BaseModel, Field
+
+
+class AssetType(str, Enum):
+    # Market-traded
+    STOCK = "stock"
+    MUTUAL_FUND = "mutual_fund"
+    ETF = "etf"
+    GOLD = "gold"
+    SILVER = "silver"
+    COMMODITY = "commodity"
+    REIT = "reit"
+    INVIT = "invit"
+    CRYPTO = "crypto"
+    FOREX = "forex"
+    INDEX = "index"
+    # Fixed income
+    GOVERNMENT_BOND = "government_bond"
+    CORPORATE_BOND = "corporate_bond"
+    GSEC = "gsec"
+    TBILL = "tbill"
+    FIXED_DEPOSIT = "fixed_deposit"
+    # Long-term / retirement
+    PPF = "ppf"
+    EPF = "epf"
+    NPS = "nps"
+
+
+class DataFrequency(str, Enum):
+    DAILY = "daily"
+    MONTHLY = "monthly"
+    PERIODIC = "periodic"  # irregular: rates published when they change
+
+
+class SeriesKind(str, Enum):
+    """What the numbers actually ARE. Never mix these up."""
+    MARKET_PRICE = "market_price"
+    NAV = "nav"
+    COMMODITY_PRICE = "commodity_price"
+    YIELD = "yield"
+    INTEREST_RATE = "interest_rate"
+
+
+class ComparisonBasis(str, Enum):
+    PRICE_RETURN = "price_return"  # returns computed from a price/NAV series
+    RATE_LEVEL = "rate_level"      # rates/yields compared as levels, not returns
+
+
+class ImplementationStatus(str, Enum):
+    AVAILABLE = "available"  # a working provider is registered
+    PLANNED = "planned"      # defined, but no provider yet
+
+
+class CategoryInfo(BaseModel):
+    id: AssetType
+    name: str
+    group: str = Field(description="market_traded | fixed_income | long_term")
+    description: str
+    data_frequency: DataFrequency
+    series_kind: SeriesKind
+    historical_data_supported: bool
+    comparison_supported: bool
+    comparison_basis: ComparisonBasis
+    geography: str
+    primary_source: str
+    status: ImplementationStatus = ImplementationStatus.PLANNED
+    notes: Optional[str] = Field(
+        default=None, description="Data limitations the client should know about"
+    )
+
+
+class CategoriesResponse(BaseModel):
+    total: int
+    available_count: int
+    categories: List[CategoryInfo]
+    disclaimer: str
+
+    model_config = {
+        "json_schema_extra": {
+            "example": {
+                "total": 18,
+                "available_count": 0,
+                "categories": [
+                    {
+                        "id": "stock",
+                        "name": "Stocks / Equities",
+                        "group": "market_traded",
+                        "description": "Listed company shares.",
+                        "data_frequency": "daily",
+                        "series_kind": "market_price",
+                        "historical_data_supported": True,
+                        "comparison_supported": True,
+                        "comparison_basis": "price_return",
+                        "geography": "India (NSE/BSE) + international",
+                        "primary_source": "Yahoo Finance via yfinance",
+                        "status": "planned",
+                        "notes": "yfinance is unofficial; data may be delayed.",
+                    }
+                ],
+                "disclaimer": "Educational analysis only. Not investment advice.",
+            }
+        }
+    }
+    # ---------- Step 4: search + history ----------
+
+class SearchResultItem(BaseModel):
+    identifier: str = Field(description="Symbol or scheme code to use in /history")
+    name: str
+    asset_type: AssetType
+    exchange: Optional[str] = None
+    market: Optional[str] = None
+    currency: Optional[str] = None
+    source: Optional[str] = None
+
+
+class SearchResponse(BaseModel):
+    query: str
+    asset_type: Optional[AssetType] = None
+    count: int
+    results: List[SearchResultItem]
+
+
+class HistoryPoint(BaseModel):
+    date: str = Field(description="YYYY-MM-DD")
+    value: float
+
+
+class DataQuality(BaseModel):
+    raw_points: int
+    valid_points: int
+    dropped_missing: int
+    dropped_non_positive: int
+    dropped_duplicates: int
+
+
+class HistoryResponse(BaseModel):
+    identifier: str
+    name: str
+    asset_type: AssetType
+    series_kind: SeriesKind
+    currency: Optional[str] = None
+    unit: str
+    source: str
+    native_frequency: DataFrequency
+    returned_frequency: str
+    period: str
+    start_date: str
+    end_date: str
+    first_value: float
+    latest_value: float
+    latest_date: str
+    points_count: int
+    data_quality: DataQuality
+    notes: List[str]
+    retrieved_at: str = Field(description="UTC time this data was fetched")
+    data: List[HistoryPoint]
+    disclaimer: str
+    # ---------- Step 6: single-investment analysis ----------
+
+class AnalysisMetrics(BaseModel):
+    total_return_pct: float = Field(description="Total change from first to last value, in %")
+    cagr_pct: Optional[float] = Field(
+        default=None, description="Compound annual growth rate in %. Null if history is under ~11 months"
+    )
+    annualized_volatility_pct: Optional[float] = Field(
+        default=None, description="Std deviation of periodic returns, annualized, in %"
+    )
+    max_drawdown_pct: float = Field(description="Worst peak-to-trough fall, in % (negative)")
+    max_drawdown_peak_date: str
+    max_drawdown_trough_date: str
+    max_drawdown_recovery_date: Optional[str] = Field(
+        default=None, description="Null if the old peak has not been regained"
+    )
+    best_period_return_pct: float
+    best_period_date: str
+    worst_period_return_pct: float
+    worst_period_date: str
+    positive_periods_pct: float = Field(description="Share of periods with a positive return, in %")
+    return_period_unit: str = Field(description="day, week or month")
+    periods_per_year_used: int
+
+
+class DataCoverage(BaseModel):
+    requested_period: str
+    requested_start_date: Optional[str] = None
+    first_data_date: str
+    last_data_date: str
+    history_years: float
+    points_count: int
+    shorter_than_requested: bool
+    data_quality: DataQuality
+
+
+class AnalysisResponse(BaseModel):
+    analysis_type: str = Field(default="price_return", description="price_return or rate_level")
+    identifier: str
+    name: str
+    asset_type: AssetType
+    series_kind: SeriesKind
+    currency: Optional[str] = None
+    unit: str
+    source: str
+    native_frequency: DataFrequency
+    analysis_frequency: str
+    first_value: float
+    latest_value: float
+    latest_date: str
+    metrics: AnalysisMetrics
+    coverage: DataCoverage
+    methodology: List[str]
+    notes: List[str]
+    retrieved_at: str
+    disclaimer: str
+    
+    # ---------- Step 7: comparison ----------
+
+class CompareInvestmentRef(BaseModel):
+    asset_type: AssetType
+    symbol: str = Field(
+        min_length=1,
+        max_length=30,
+        pattern=r"^[A-Za-z0-9.\-^=&_]+$",
+        description="Symbol or scheme code, e.g. TCS.NS or 120503",
+    )
+
+
+class CompareRequest(BaseModel):
+    investments: List[CompareInvestmentRef] = Field(min_length=2, max_length=10)
+    period: str = Field(default="5y", description="1y, 3y, 5y, 10y or max")
+    frequency: str = Field(default="monthly", description="daily, weekly or monthly")
+
+    model_config = {
+        "json_schema_extra": {
+            "example": {
+                "investments": [
+                    {"asset_type": "stock", "symbol": "TCS.NS"},
+                    {"asset_type": "stock", "symbol": "INFY.NS"},
+                    {"asset_type": "stock", "symbol": "RELIANCE.NS"},
+                ],
+                "period": "5y",
+                "frequency": "monthly",
+            }
+        }
+    }
+
+
+class ComparisonMetrics(BaseModel):
+    total_return_pct: float
+    cagr_pct: Optional[float] = Field(
+        default=None, description="Null if the common window is under ~11 months"
+    )
+    annualized_volatility_pct: Optional[float] = None
+    max_drawdown_pct: float
+    max_drawdown_peak_date: str
+    max_drawdown_trough_date: str
+    max_drawdown_recovery_date: Optional[str] = None
+
+
+class CompareInvestmentResult(BaseModel):
+    id: str = Field(description="Unique key used in the chart data, e.g. stock:TCS.NS")
+    identifier: str
+    name: str
+    asset_type: AssetType
+    series_kind: SeriesKind
+    currency: Optional[str] = None
+    unit: str
+    source: str
+    native_frequency: DataFrequency
+    history_start: str = Field(
+        description="First date of this investment's own history at the comparison "
+        "frequency (month-end label when monthly)"
+    )
+    history_end: str
+    first_value: float = Field(description="Value at the start of the common window")
+    last_value: float = Field(description="Value at the end of the common window")
+    metrics: ComparisonMetrics
+
+
+class ComparisonWindow(BaseModel):
+    requested_period: str
+    requested_start_date: Optional[str] = None
+    start_date: str
+    end_date: str
+    aligned_points: int
+    history_years: float
+    shorter_than_requested: bool
+    limited_by: Optional[str] = Field(
+        default=None,
+        description="id of the investment whose later start date shortened the window",
+    )
+
+
+class NormalizedSeries(BaseModel):
+    id: str
+    label: str
+    values: List[float] = Field(description="One value per date in `dates`, starting at 100")
+
+
+class PerformanceChart(BaseModel):
+    base_value: float
+    dates: List[str]
+    series: List[NormalizedSeries]
+
+
+class BarPoint(BaseModel):
+    id: str
+    label: str
+    value: Optional[float] = None
+
+
+class BarCharts(BaseModel):
+    total_return_pct: List[BarPoint]
+    annualized_volatility_pct: List[BarPoint]
+    max_drawdown_pct: List[BarPoint]
+
+
+class CorrelationResult(BaseModel):
+    ids: List[str]
+    labels: List[str]
+    matrix: List[List[Optional[float]]] = Field(
+        description="matrix[i][j] = correlation between ids[i] and ids[j], from -1 to +1"
+    )
+    observations: int = Field(description="Number of overlapping return observations used")
+    return_frequency: str
+
+
+class RateInvestmentResult(BaseModel):
+    id: str
+    identifier: str
+    name: str
+    asset_type: AssetType
+    series_kind: SeriesKind
+    currency: Optional[str] = None
+    unit: str
+    source: str
+    native_frequency: DataFrequency
+    history_start: str
+    history_end: str
+    first_rate_pct: float
+    latest_rate_pct: float
+    average_rate_pct: float = Field(description="Simple average of the rate values in the common window")
+    minimum_rate_pct: float
+    maximum_rate_pct: float
+    change_over_window_pp: float = Field(description="Last rate minus first rate, in percentage points")
+    number_of_rate_changes: int
+    accrual_total_return_pct: Optional[float] = Field(
+        default=None,
+        description="Illustration only: growth of 100 at the declared rate over the window. "
+        "Null for series where this does not apply",
+    )
+
+
+class RateVsMarketRow(BaseModel):
+    market_id: str
+    market_label: str
+    rate_id: str
+    rate_label: str
+    market_total_return_pct: float
+    market_cagr_pct: Optional[float] = None
+    rate_average_pct: float
+    rate_accrual_total_return_pct: Optional[float] = None
+    cagr_minus_average_rate_pp: Optional[float] = Field(
+        default=None, description="Market CAGR minus the average declared rate, in percentage points"
+    )
+
+
+class RateLevelChart(BaseModel):
+    dates: List[str]
+    series: List[NormalizedSeries] = Field(description="values are the rate in % per year")
+
+
+class CompareCharts(BaseModel):
+    performance: PerformanceChart
+    bars: BarCharts
+    correlation_matrix: Optional[CorrelationResult] = None
+    rate_levels: Optional[RateLevelChart] = None
+
+
+class CompareResponse(BaseModel):
+    period: str
+    requested_frequency: str
+    comparison_frequency: str
+    window: ComparisonWindow
+    comparison_type: str = "market"
+    investments: List[CompareInvestmentResult]
+    rate_investments: List[RateInvestmentResult] = []
+    rate_vs_market: List[RateVsMarketRow] = []
+    charts: CompareCharts
+    warnings: List[str]
+    methodology: List[str]
+    retrieved_at: str
+    disclaimer: str
+    
+    # ---------- Step 8: standalone correlation ----------
+
+class CorrelationRequest(CompareRequest):
+    """Same inputs as /compare: 2 to 10 investments, a period and a frequency."""
+
+
+class CorrelationPair(BaseModel):
+    id_a: str
+    label_a: str
+    id_b: str
+    label_b: str
+    correlation: float = Field(description="-1 to +1")
+    direction: str = Field(description="positive (move together) or negative (move opposite)")
+    strength: str = Field(description="very weak, weak, moderate, strong or very strong")
+
+
+class CorrelationAnalysisResponse(BaseModel):
+    period: str
+    comparison_frequency: str
+    window: ComparisonWindow
+    correlation: CorrelationResult
+    pairs: List[CorrelationPair] = Field(description="Sorted from strongest to weakest")
+    warnings: List[str]
+    methodology: List[str]
+    retrieved_at: str
+    disclaimer: str
+    
+    # ---------- Step 12: rate-based analysis ----------
+
+class RateChange(BaseModel):
+    date: str
+    from_rate_pct: float
+    to_rate_pct: float
+
+
+class RateAnalysisResponse(BaseModel):
+    analysis_type: str = Field(default="rate_level", description="price_return or rate_level")
+    identifier: str
+    name: str
+    asset_type: AssetType
+    series_kind: SeriesKind
+    currency: Optional[str] = None
+    unit: str
+    source: str
+    native_frequency: DataFrequency
+    analysis_frequency: str
+    latest_rate_pct: float
+    latest_date: str
+    first_rate_pct: float
+    average_rate_pct: float = Field(description="Simple average of the monthly rate values in the window")
+    minimum_rate_pct: float
+    maximum_rate_pct: float
+    change_over_window_pp: float = Field(description="Last rate minus first rate, in percentage points")
+    number_of_rate_changes: int
+    rate_changes: List[RateChange] = Field(description="The most recent changes (at most 12)")
+    coverage: DataCoverage
+    methodology: List[str]
+    notes: List[str]
+    retrieved_at: str
+    disclaimer: str
+
+===== app\modules\module2_market_analysis\services\history_service.py =====
+"""Fetch + clean + resample one investment's history.
+
+`load_series` is reused by /analyze and /compare in later steps.
+"""
+from dataclasses import dataclass, field
+from typing import Dict, List
+
+import pandas as pd
+
+from app.modules.module2_market_analysis.calculations.normalization import RESAMPLE_RULES
+from app.modules.module2_market_analysis.exceptions import (
+    DataUnavailableError,
+    InsufficientDataError,
+    InvalidRequestError,
+)
+from app.modules.module2_market_analysis.providers.base import SeriesMetadata
+from app.modules.module2_market_analysis.schemas import (
+    AssetType,
+    DataQuality,
+    HistoryPoint,
+    HistoryResponse,
+    SeriesKind,
+)
+from app.modules.module2_market_analysis.services.registry import require_provider
+from app.modules.module2_market_analysis.utils.data_checks import (
+    describe_suspects,
+    find_suspect_points,
+)
+from app.modules.module2_market_analysis.utils.date_utils import clean_series, get_start_date
+
+DISCLAIMER = (
+    "Educational analysis based on historical data. Past performance does not "
+    "guarantee future results. This is not investment advice."
+)
+
+# Finer frequency = smaller number. You cannot create daily data from monthly data.
+FREQ_ORDER = {"daily": 1, "weekly": 2, "monthly": 3}
+
+
+@dataclass
+class LoadedSeries:
+    metadata: SeriesMetadata
+    series: pd.Series            # at the requested frequency
+    latest_value: float          # most recent REAL data point (not resampled)
+    latest_date: pd.Timestamp
+    quality: Dict[str, int]
+    notes: List[str] = field(default_factory=list)
+    period: str = "1y"
+    frequency: str = "daily"
+
+
+def load_series(
+    asset_type: AssetType, identifier: str, period: str = "1y", frequency: str = "daily"
+) -> LoadedSeries:
+    freq = (frequency or "").strip().lower()
+    if freq not in RESAMPLE_RULES:
+        raise InvalidRequestError(
+            f"Unsupported frequency '{frequency}'. Allowed: {', '.join(RESAMPLE_RULES)}."
+        )
+    identifier = (identifier or "").strip()
+    if not identifier:
+        raise InvalidRequestError("An investment identifier (symbol or code) is required.")
+
+    start = get_start_date(period)
+    provider = require_provider(asset_type)
+    hist = provider.get_history(identifier, start=start)
+    meta = hist.metadata
+
+    native = meta.frequency.value
+    if native in FREQ_ORDER and FREQ_ORDER[freq] < FREQ_ORDER[native]:
+        raise InvalidRequestError(
+            f"This investment only has {native} data, so '{freq}' is not possible. "
+            f"Use '{native}' or a coarser frequency."
+        )
+
+    # Interest rates / yields may legitimately be zero or negative; prices may not.
+    allow_non_positive = meta.series_kind in (SeriesKind.INTEREST_RATE, SeriesKind.YIELD)
+    clean, quality = clean_series(hist.data, allow_non_positive=allow_non_positive)
+
+    if start is not None:
+        clean = clean[clean.index >= pd.Timestamp(start)]
+    if clean.empty:
+        raise DataUnavailableError("No data is available for this investment in the selected period.")
+    if len(clean) < 2:
+        raise InsufficientDataError("Fewer than 2 data points are available for this period.")
+
+    latest_value = float(clean.iloc[-1])
+    latest_date = clean.index[-1]
+    notes = list(meta.notes)
+    if native == "daily" and meta.series_kind in (SeriesKind.MARKET_PRICE, SeriesKind.NAV):
+        suspects = find_suspect_points(clean)
+        if suspects:
+            notes.append(describe_suspects(suspects))
+    series = clean
+
+    rule = RESAMPLE_RULES[freq]
+    if rule is not None and native != freq:
+        resampled = clean.resample(rule).last().dropna()
+        # Do not label the last (possibly incomplete) period with a future date
+        if len(resampled) and resampled.index[-1] > latest_date:
+            labels = resampled.index.tolist()
+            labels[-1] = latest_date
+            resampled.index = pd.DatetimeIndex(labels)
+        series = resampled
+        notes.append(
+            f"Converted from {native} to {freq} using the last available value in each period."
+        )
+        if len(series) < 2:
+            raise InsufficientDataError(
+                f"Only {len(series)} {freq} data point(s) in this period. Try a longer period or a finer frequency."
+            )
+
+    return LoadedSeries(
+        metadata=meta,
+        series=series,
+        latest_value=latest_value,
+        latest_date=latest_date,
+        quality=quality,
+        notes=notes,
+        period=period.strip().lower(),
+        frequency=freq,
+    )
+
+
+def get_history_response(
+    asset_type: AssetType, identifier: str, period: str = "1y", frequency: str = "daily"
+) -> HistoryResponse:
+    loaded = load_series(asset_type, identifier, period, frequency)
+    m = loaded.metadata
+    s = loaded.series
+    return HistoryResponse(
+        identifier=m.identifier,
+        name=m.name,
+        asset_type=m.asset_type,
+        series_kind=m.series_kind,
+        currency=m.currency,
+        unit=m.unit,
+        source=m.source,
+        native_frequency=m.frequency,
+        returned_frequency=loaded.frequency,
+        period=loaded.period,
+        start_date=s.index[0].date().isoformat(),
+        end_date=s.index[-1].date().isoformat(),
+        first_value=round(float(s.iloc[0]), 4),
+        latest_value=round(loaded.latest_value, 4),
+        latest_date=loaded.latest_date.date().isoformat(),
+        points_count=len(s),
+        data_quality=DataQuality(**loaded.quality),
+        notes=loaded.notes,
+        retrieved_at=m.retrieved_at,
+        data=[
+            HistoryPoint(date=idx.date().isoformat(), value=round(float(v), 4))
+            for idx, v in s.items()
+        ],
+        disclaimer=DISCLAIMER,
+    )
+
+===== app\modules\module2_market_analysis\calculations\normalization.py =====
+"""Normalising and aligning series so different investments can be compared."""
+from typing import Dict
+
+import pandas as pd
+
+from app.modules.module2_market_analysis.calculations.returns import (
+    require_valid_prices,
+)
+from app.modules.module2_market_analysis.exceptions import (
+    InsufficientDataError,
+    InvalidRequestError,
+)
+
+# pandas resample codes for each supported frequency
+RESAMPLE_RULES = {"daily": None, "weekly": "W-FRI", "monthly": "ME"}
+
+
+def normalize_to_base(prices: pd.Series, base: float = 100.0) -> pd.Series:
+    """Rescale so the first value equals `base` (default 100).
+
+    This lets a Rs 3,500 stock and a Rs 45 NAV share one chart.
+    """
+    require_valid_prices(prices)
+    return prices / prices.iloc[0] * base
+
+
+def align_series(series_map: Dict[str, pd.Series], frequency: str) -> pd.DataFrame:
+    """Put several series on one common frequency and common dates.
+
+    1. Convert each series to the chosen frequency (last value in each period).
+    2. Keep only dates where EVERY series has a value (inner join).
+    Because of step 2 the table starts at the LATEST first-date of all series,
+    so everything is compared over the same window.
+    """
+    key = (frequency or "").strip().lower()
+    if key not in RESAMPLE_RULES:
+        raise InvalidRequestError(
+            f"Unsupported frequency '{frequency}'. Allowed: {', '.join(RESAMPLE_RULES)}."
+        )
+    if len(series_map) < 2:
+        raise InvalidRequestError("At least 2 series are needed to align.")
+
+    rule = RESAMPLE_RULES[key]
+    resampled = {}
+    for name, s in series_map.items():
+        resampled[name] = s if rule is None else s.resample(rule).last()
+
+    df = pd.DataFrame(resampled).dropna(how="any")
+    if len(df) < 2:
+        raise InsufficientDataError(
+            "The selected investments have fewer than 2 overlapping dates."
+        )
+    return df
+
+===== app\modules\module2_market_analysis\calculations\returns.py =====
+"""Total return, CAGR and periodic returns.
+
+All results are FRACTIONS: 0.25 means +25%.
+"""
+from typing import Optional
+
+import pandas as pd
+
+from app.modules.module2_market_analysis.exceptions import (
+    InsufficientDataError,
+    InvalidRequestError,
+)
+
+# Annualisation assumptions (periods in one year)
+PERIODS_PER_YEAR = {"daily": 252, "weekly": 52, "monthly": 12}
+DAYS_PER_YEAR = 365.25
+
+
+def get_periods_per_year(frequency: str) -> int:
+    key = (frequency or "").strip().lower()
+    if key not in PERIODS_PER_YEAR:
+        allowed = ", ".join(PERIODS_PER_YEAR.keys())
+        raise InvalidRequestError(
+            f"Unsupported frequency '{frequency}'. Allowed: {allowed}."
+        )
+    return PERIODS_PER_YEAR[key]
+
+
+def require_valid_prices(prices: pd.Series, min_points: int = 2) -> None:
+    """Shared safety check used by the calculation functions."""
+    if not isinstance(prices, pd.Series):
+        raise InvalidRequestError("Prices must be a pandas Series.")
+    if len(prices) < min_points:
+        raise InsufficientDataError(
+            f"At least {min_points} data points are required; got {len(prices)}."
+        )
+    if (prices <= 0).any():
+        raise InvalidRequestError(
+            "Prices must be positive for return calculations."
+        )
+
+
+def total_return(prices: pd.Series) -> float:
+    """(last / first) - 1.  Example: 100 -> 121 gives 0.21 (21%)."""
+    require_valid_prices(prices)
+    return float(prices.iloc[-1] / prices.iloc[0] - 1)
+
+
+def cagr(prices: pd.Series, min_years: float = 1.0) -> Optional[float]:
+    """Compound Annual Growth Rate = (last/first) ** (1/years) - 1.
+
+    Years are measured with real calendar dates (days / 365.25).
+    Returns None when the history is shorter than `min_years`, because
+    annualising a few months of data is misleading.
+    """
+    require_valid_prices(prices)
+    days = (prices.index[-1] - prices.index[0]).days
+    years = days / DAYS_PER_YEAR
+    if years <= 0:
+        raise InsufficientDataError("History must span more than one day.")
+    if years < min_years:
+        return None
+    return float((prices.iloc[-1] / prices.iloc[0]) ** (1 / years) - 1)
+
+
+def periodic_returns(prices: pd.Series) -> pd.Series:
+    """Simple return for each period: price_t / price_(t-1) - 1."""
+    require_valid_prices(prices)
+    return prices.pct_change().dropna()
+
+===== app\modules\module2_market_analysis\calculations\risk_metrics.py =====
+"""Volatility."""
+import numpy as np
+import pandas as pd
+
+from app.modules.module2_market_analysis.exceptions import InsufficientDataError
+
+
+def annualized_volatility(returns: pd.Series, periods_per_year: int) -> float:
+    """Sample standard deviation of periodic returns x sqrt(periods per year).
+
+    Use 252 for daily stock data, 12 for monthly data, 365 for daily crypto.
+    Never feed daily returns with a monthly factor (or vice versa).
+    """
+    r = returns.dropna()
+    if len(r) < 2:
+        raise InsufficientDataError(
+            "At least 2 return observations are needed to compute volatility."
+        )
+    return float(r.std(ddof=1) * np.sqrt(periods_per_year))
+
+===== requirements.txt =====
+fastapi==0.115.6
+uvicorn[standard]==0.34.0
+sqlalchemy==2.0.36
+psycopg2-binary==2.9.10
+pydantic==2.10.4
+python-dotenv==1.0.1
+httpx==0.28.1
+google-auth==2.37.0
+requests==2.32.3
+pytest==8.3.4
+pandas==3.1.1
+numpy==2.5.5
+yfinance==1.8.0
+openpyxl==3.1.5
+PyPortfolioOpt==1.6.0
+cvxpy==1.9.4
+scipy==1.18.1
+scikit-learn==1.9.1
+
+===== app\main.py =====
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from app.core.config import settings
+from app.database import models  # noqa: F401  (registers tables)
+from app.database.connection import Base, engine
+from app.modules.module1_investor_profiling.routes import router as module1_router
+from app.modules.module2_market_analysis.routes import router as module2_router
+from app.modules.module2_market_analysis.error_handlers import register_error_handlers
+from app.modules.module3_portfolio_optimization.routes import router as module3_router
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    Base.metadata.create_all(bind=engine)
+    yield
+
+
+app = FastAPI(title="AlgoRidge Wealth Engine API", version="0.1.0", lifespan=lifespan)
+
+app.add_middleware(CORSMiddleware, allow_origins=settings.CORS_ORIGINS,
+                   allow_methods=["*"], allow_headers=["*"])
+
+app.include_router(module1_router)
+app.include_router(module2_router)
+register_error_handlers(app)
+app.include_router(module3_router)
+
+@app.get("/health", tags=["System"])
+def health():
+    return {"status": "ok"}
+
+===== .env.example =====
+DATABASE_URL=sqlite:///./algoridge.db
+# PostgreSQL: DATABASE_URL=postgresql+psycopg2://postgres:password@localhost:5432/algoridge
+
+AUTH_MODE=dev
+GOOGLE_CLIENT_ID=
+
+GROQ_API_KEY==your_groq_api_key_here
+GROQ_MODEL=openai/gpt-oss-120b
+GROQ_TIMEOUT_SECONDS=5
+ENABLE_LLM_EXPLANATION=true
+
+CORS_ORIGINS=*
+# Optional free CoinGecko Demo key (https://www.coingecko.com/en/developers/dashboard).
+# The crypto provider works without it, with lower rate limits.
+COINGECKO_DEMO_API_KEY=
+# Quote currency for crypto prices: inr or usd
+CRYPTO_VS_CURRENCY=inr
