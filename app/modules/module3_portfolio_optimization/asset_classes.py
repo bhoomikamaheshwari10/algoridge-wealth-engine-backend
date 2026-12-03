@@ -126,21 +126,58 @@ def classify(asset_type: AssetType, name: str, series_notes: List[str]) -> Class
     )
 
 
-def check_feasibility(max_equity_pct: int, items: List[Tuple[bool, float]]) -> dict:
-    """Can this selection be fully invested while keeping equity within the cap?
 
-    items = [(counts_toward_equity_cap, max_weight), ...]
-    Most investable = min(equity cap, total equity room) + total non-equity room.
+def check_feasibility(max_equity_pct: int, items: List[Tuple]) -> dict:
+    """
+    Check whether selected candidates can reach 100% allocation.
+
+    Supports:
+      Old format: (is_equity, max_weight)
+      New format: (is_equity, asset_class, max_weight)
     """
     cap = max_equity_pct / 100
-    equity_room = sum(weight for is_equity, weight in items if is_equity)
-    other_room = sum(weight for is_equity, weight in items if not is_equity)
-    reachable = min(cap, equity_room) + other_room
+
+    equity_room = 0.0
+    gold_commodity_room = 0.0
+    debt_room = 0.0
+
+    for item in items:
+        if len(item) == 2:
+            is_equity, max_weight = item
+            asset_class = EQUITY if is_equity else DEBT
+        elif len(item) == 3:
+            is_equity, asset_class, max_weight = item
+        else:
+            raise ValueError("Invalid feasibility item format")
+
+        if is_equity:
+            equity_room += max_weight
+        elif asset_class in (GOLD, COMMODITY):
+            gold_commodity_room += max_weight
+        else:
+            debt_room += max_weight
+
+    reachable = (
+        min(cap, equity_room)
+        + min(MAX_GOLD_COMMODITY_WEIGHT, gold_commodity_room)
+        + debt_room
+    )
+
     feasible = reachable >= 1 - 1e-9
     missing = max(0.0, 1 - reachable)
-    extra = 0 if feasible else math.ceil(missing / MAX_WEIGHT_DIVERSIFIED - 1e-9)
+
+    extra = (
+        0 if feasible
+        else math.ceil(missing / MAX_WEIGHT_DIVERSIFIED - 1e-9)
+    )
+
     return {
         "feasible": feasible,
         "max_investable_pct": round(min(reachable, 1.0) * 100, 1),
         "extra_non_equity_candidates_needed": extra,
     }
+
+    
+MAX_WEIGHT_SINGLE_ISSUER = 0.35
+MAX_WEIGHT_DIVERSIFIED = 0.60
+MAX_GOLD_COMMODITY_WEIGHT = 0.25

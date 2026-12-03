@@ -10,7 +10,12 @@ import numpy as np
 
 from app.modules.module2_market_analysis.calculations.returns import DAYS_PER_YEAR
 from app.modules.module2_market_analysis.services.history_service import DISCLAIMER
-from app.modules.module3_portfolio_optimization.asset_classes import check_feasibility
+from app.modules.module3_portfolio_optimization.asset_classes import (
+    GOLD,
+    COMMODITY,
+    MAX_GOLD_COMMODITY_WEIGHT,
+    check_feasibility,
+)
 from app.modules.module3_portfolio_optimization.estimates_service import load_estimation_inputs
 from app.modules.module3_portfolio_optimization.estimators import periodic_returns_frame
 from app.modules.module3_portfolio_optimization.optimizers import (
@@ -46,11 +51,24 @@ def _pct(value: float) -> float:
 def build_spec(data, max_equity_pct: int) -> ConstraintSpec:
     by_id = {c.id: c for c in data.candidates}
     ids = list(data.prices.columns)
+
     return ConstraintSpec(
         ids=ids,
         max_weights=np.array([by_id[i].max_weight for i in ids]),
-        equity_mask=np.array([1.0 if by_id[i].classification.counts_toward_equity_cap else 0.0 for i in ids]),
+        equity_mask=np.array([
+            1.0 if by_id[i].classification.counts_toward_equity_cap else 0.0
+            for i in ids
+        ]),
         max_equity=max_equity_pct / 100,
+        class_masks={
+            "gold_commodity": np.array([
+                1.0 if by_id[i].classification.asset_class in (GOLD, COMMODITY) else 0.0
+                for i in ids
+            ])
+        },
+        class_caps={
+            "gold_commodity": MAX_GOLD_COMMODITY_WEIGHT
+        },
     )
 
 
@@ -59,8 +77,11 @@ def _readable_constraints(codes: List[str], spec: ConstraintSpec, names: Dict[st
     for code in codes:
         if code == "equity_cap":
             out.append(f"Equity total is at your {max_equity_pct}% limit")
-        elif code.startswith("class_cap:"):
-            out.append(f"Total {code.split(':', 1)[1]} is at its group limit")
+        elif code == "class_cap:gold_commodity":
+            out.append(
+                f"Combined gold and commodity allocation is at its "
+                f"{MAX_GOLD_COMMODITY_WEIGHT * 100:.0f}% limit"
+            )
         elif code.startswith("max_weight:"):
             asset_id = code.split(":", 1)[1]
             limit = spec.max_weights[spec.ids.index(asset_id)]
@@ -80,7 +101,14 @@ def build_preview(
 
     feasibility = check_feasibility(
         limits.max_equity_pct,
-        [(c.classification.counts_toward_equity_cap, c.max_weight) for c in data.candidates],
+        [
+            (
+                c.classification.counts_toward_equity_cap,
+                c.classification.asset_class,
+                c.max_weight,
+            )
+            for c in data.candidates
+        ],
     )
     if not feasibility["feasible"]:
         raise OptimizationError(
@@ -144,16 +172,7 @@ def build_preview(
         "This is a PREVIEW of the optimizers, not a recommendation. Expected returns are estimates "
         "from past data, not forecasts."
     )
-    gold_weight = max(
-        (sum(r.weight_pct for r in p.weights if r.asset_class in ("gold", "commodity")) for p in portfolios),
-        default=0.0,
-    )
-    if gold_weight > 25:
-        warnings.append(
-            f"Gold and commodities reach {gold_weight:.0f}% in at least one portfolio, because they had the "
-            "best past results. Without a limit on gold, an optimizer leans on whichever asset did best "
-            "recently. A group limit for gold will be added when the three portfolios are built."
-        )
+
 
     window_start, window_end = prices.index[0], prices.index[-1]
     return OptimizerPreviewResponse(
@@ -178,6 +197,7 @@ def build_preview(
             "Fully invested (weights add to 100%), no shorting",
             "Each holding at or below its maximum weight (35% single company or trust, 60% fund or ETF)",
             f"Equity total at most {limits.max_equity_pct}% (your Module 1 risk profile)",
+            "Combined gold and commodity allocation at most 25%",
         ],
         portfolios=portfolios,
         warnings=warnings,

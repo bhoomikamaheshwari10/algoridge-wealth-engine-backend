@@ -11,12 +11,15 @@ from app.modules.module3_portfolio_optimization.estimates_service import build_e
 from app.modules.module3_portfolio_optimization.estimators import DEFAULT_HISTORICAL_WEIGHT
 from app.modules.module3_portfolio_optimization.optimizer_preview_service import build_preview
 from app.modules.module3_portfolio_optimization.profile_bridge import load_profile_limits
+from app.modules.module3_portfolio_optimization.portfolio_builder import build_portfolios
+from app.modules.module3_portfolio_optimization.optimizers import OptimizationError
 from app.modules.module3_portfolio_optimization.schemas import (
     CandidateCheckRequest,
     CandidateCheckResponse,
     EstimatesResponse,
     OptimizerPreviewResponse,
     ProfileLimitsResponse,
+    FinalPortfolioResponse,
 )
 
 logger = logging.getLogger(__name__)
@@ -141,4 +144,41 @@ def optimizer_preview(
         raise
     except Exception:  # noqa: BLE001
         logger.exception("Unexpected error in /optimizer-preview")
+        raise _unexpected_error()
+    
+@router.post(
+    "/build",
+    response_model=FinalPortfolioResponse,
+    summary="Build the final Lower Risk, Balanced and Growth portfolios",
+)
+def build_final_portfolios(
+    payload: CandidateCheckRequest,
+    user_id: str | None = Query(default=None, description="Required in dev auth mode"),
+    authorization: str | None = Header(default=None),
+    historical_weight: float = Query(
+        DEFAULT_HISTORICAL_WEIGHT, ge=0.0, le=1.0,
+        description="Share of the historical estimate in the blend (0 to 1)",
+    ),
+    db: Session = Depends(get_db),
+):
+    """Builds the final three portfolios using Module 1 limits and Module 2 market data."""
+    uid = resolve_user_id(user_id, authorization)
+    limits = load_profile_limits(db, uid)
+
+    try:
+        return build_portfolios(limits, payload, historical_weight)
+    except MarketDataError as exc:
+        raise _http_error(exc)
+    except OptimizationError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail={
+                "error_code": "optimization_error",
+                "message": str(exc),
+            },
+        )
+    except HTTPException:
+        raise
+    except Exception:  # noqa: BLE001
+        logger.exception("Unexpected error in /build")
         raise _unexpected_error()

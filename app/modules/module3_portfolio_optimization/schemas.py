@@ -215,3 +215,58 @@ class OptimizerPreviewResponse(BaseModel):
     methodology: List[str]
     retrieved_at: str
     disclaimer: str
+    
+    
+# ---------- Step 6: final portfolio builder ----------
+
+class ExcludedHolding(BaseModel):
+    id: str
+    name: str
+    initial_weight_pct: float
+    reason: str
+
+
+class FinalPortfolio(BaseModel):
+    key: str
+    label: str
+    method: str
+    weights: List[WeightRow]
+
+    expected_return_pct: float
+    volatility_pct: float
+    sharpe_ratio: Optional[float] = None
+    cvar_95_period_loss_pct: float
+
+    equity_pct: float
+    gold_commodity_pct: float
+
+    holdings_count: int
+    effective_holdings: float
+    largest_weight_pct: float
+
+    binding_constraints: List[str]
+    excluded_holdings: List[ExcludedHolding]
+    warnings: List[str]
+
+
+class FinalPortfolioResponse(BaseModel):
+    user_id: str
+    risk_category: str
+    risk_category_label: str
+    recommended_portfolio_key: Optional[str] = None
+
+    max_equity_pct: int
+    frequency: str
+    periods_per_year: int
+    window: CandidateWindow
+
+    historical_weight: float
+    risk_free_rate_pct: float
+
+    constraints: List[str]
+    portfolios: List[FinalPortfolio]
+
+    warnings: List[str]
+    methodology: List[str]
+    retrieved_at: str
+    disclaimer: str

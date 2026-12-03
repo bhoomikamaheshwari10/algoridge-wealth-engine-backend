@@ -72,9 +72,16 @@ def check_candidates(limits: ProfileLimitsResponse, request: CandidateCheckReque
     ]
 
     feas = check_feasibility(
-        limits.max_equity_pct,
-        [(c.classification.counts_toward_equity_cap, c.max_weight) for c in data.candidates],
-    )
+    limits.max_equity_pct,
+    [
+        (
+            c.classification.counts_toward_equity_cap,
+            c.classification.asset_class,
+            c.max_weight,
+        )
+        for c in data.candidates
+    ],
+)
     if feas["feasible"]:
         message = (
             f"This selection can be fully invested while keeping equity within your "
