@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.core.config import settings
 from app.database import models  # noqa: F401  (registers tables)
 from app.database.connection import Base, engine
+from app.modules.module4_portfolio_monitoring.routes import router as module4_router
 from app.modules.module1_investor_profiling.routes import router as module1_router
 from app.modules.module2_market_analysis.routes import router as module2_router
 from app.modules.module2_market_analysis.error_handlers import register_error_handlers
@@ -26,6 +27,7 @@ app.include_router(module1_router)
 app.include_router(module2_router)
 register_error_handlers(app)
 app.include_router(module3_router)
+app.include_router(module4_router)
 
 @app.get("/health", tags=["System"])
 def health():
