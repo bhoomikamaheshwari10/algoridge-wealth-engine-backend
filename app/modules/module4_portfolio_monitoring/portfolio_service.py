@@ -166,7 +166,7 @@ def save_selected_portfolio(
         db.refresh(portfolio)
     except Exception:
         db.rollback()
-    raise
+        raise
 
     return portfolio
 
