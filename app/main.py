@@ -12,6 +12,7 @@ from app.modules.module2_market_analysis.routes import router as module2_router
 from app.modules.module2_market_analysis.error_handlers import register_error_handlers
 from app.modules.module3_portfolio_optimization.routes import router as module3_router
 from app.modules.module2_market_analysis.services.registry import warm_provider_caches
+from app.modules.module5_ai_explanations.routes import router as module5_router
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -30,6 +31,7 @@ app.include_router(module2_router)
 register_error_handlers(app)
 app.include_router(module3_router)
 app.include_router(module4_router)
+app.include_router(module5_router)
 
 @app.get("/health", tags=["System"])
 def health():

@@ -18,6 +18,17 @@ class Settings:
     ENABLE_LLM_EXPLANATION = os.getenv("ENABLE_LLM_EXPLANATION", "true").lower() == "true"
 
     CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", "*").split(",")]
+    EMBEDDING_MODEL = os.getenv(
+        "EMBEDDING_MODEL",
+        "sentence-transformers/all-MiniLM-L6-v2",
+    )
+    EMBEDDING_DEVICE = os.getenv("EMBEDDING_DEVICE", "cpu")
+    EMBEDDING_BATCH_SIZE = int(os.getenv("EMBEDDING_BATCH_SIZE", "32"))
+    QDRANT_PATH = os.getenv("QDRANT_PATH", "./data/qdrant")
+    QDRANT_COLLECTION = os.getenv(
+        "QDRANT_COLLECTION",
+        "financial_knowledge",
+    )
 
 
 settings = Settings()
