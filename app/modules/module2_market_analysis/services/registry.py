@@ -47,6 +47,23 @@ def unique_providers() -> List[BaseProvider]:
             result.append(provider)
     return result
 
+def warm_provider_caches() -> None:
+    """Warm all provider master-list caches during application startup."""
+    warmed_methods = set()
+
+    for provider in unique_providers():
+        warm_cache = getattr(provider, "warm_cache", None)
+
+        if not callable(warm_cache):
+            continue
+
+        method = getattr(warm_cache, "__func__", warm_cache)
+
+        if method in warmed_methods:
+            continue
+
+        warm_cache()
+        warmed_methods.add(method)
 
 def require_provider(asset_type: AssetType) -> BaseProvider:
     """Return the provider, or raise a clear error if there isn't one yet."""

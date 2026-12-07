@@ -215,19 +215,45 @@ class PinkSheetProvider(BaseProvider):
             source=self.source_name,
         )
 
-    def search(self, query: str, limit: int = 10) -> List[InstrumentInfo]:
+    def warm_cache(self) -> None:
+        """Load World Bank commodity data during application startup."""
+        try:
+            _load()
+            logger.info("World Bank commodity cache warmed successfully.")
+        except MarketDataError:
+            logger.warning(
+                "Could not warm World Bank commodity cache; "
+                "it will retry when a search is requested."
+            )
+    def search_with_total(
+        self,
+        query: str,
+        limit: int = 10,
+    ) -> tuple[List[InstrumentInfo], int]:
         sheet = _load()
-        tokens = re.findall(r"[a-z0-9]+", query.lower())
+        tokens = re.findall(r"[a-z0-9]+", query.casefold())
+
         if not tokens:
-            return []
+            return [], 0
+
         results = []
+
         for slug, entry in sheet.items.items():
             if not self.accepts(slug):
                 continue
-            text = f"{entry.name.lower()} {slug}"
-            if all(t in text for t in tokens):
+
+            text = f"{entry.name.casefold()} {slug}"
+
+            if all(token in text for token in tokens):
                 results.append(self._info(entry))
-        return results[:limit]
+
+        total = len(results)
+        return results[:limit], total
+
+    def search(self, query: str, limit: int = 10) -> List[InstrumentInfo]:
+        results, _ = self.search_with_total(query, limit)
+        return results
+
 
     def get_history(
         self,

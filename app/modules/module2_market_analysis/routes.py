@@ -96,37 +96,57 @@ def list_categories():
     responses=ERROR_RESPONSES,
     summary="Search investments by name, symbol or code",
 )
-def search(
-    query: str = Query(..., min_length=1, max_length=50, examples=["TCS"]),
-    asset_type: Optional[AssetType] = Query(None, description="Limit the search to one category"),
-    limit: int = Query(10, ge=1, le=25),
+
+async def search(
+    query: str = Query(..., min_length=2, max_length=50, examples=["TCS"]),
+    asset_type: Optional[AssetType] = Query(
+        None,
+        description="Limit the search to one category",
+    ),
+    limit: int = Query(15, ge=1, le=50),
+    offset: int = Query(0, ge=0),
 ):
     try:
-        found = search_investments(query, asset_type, limit)
+        search_result = await search_investments(
+            query,
+            asset_type,
+            limit + offset + 1,
+        )
     except MarketDataError as exc:
         raise _http_error(exc)
     except Exception:  # noqa: BLE001
         logger.exception("Unexpected error in /search")
         raise _unexpected_error()
 
+    page = search_result.results[offset:offset + limit]
+
+    if search_result.total_is_exact:
+        has_more = offset + limit < search_result.total
+    else:
+        has_more = len(search_result.results) > offset + limit
+
     return SearchResponse(
         query=query,
         asset_type=asset_type,
-        count=len(found),
+        count=len(page),
         results=[
             SearchResultItem(
-                identifier=i.identifier,
-                name=i.name,
-                asset_type=i.asset_type,
-                exchange=i.exchange,
-                market=i.market,
-                currency=i.currency,
-                source=i.source,
+                identifier=item.identifier,
+                name=item.name,
+                asset_type=item.asset_type,
+                exchange=item.exchange,
+                market=item.market,
+                currency=item.currency,
+                source=item.source,
             )
-            for i in found
+            for item in page
         ],
+        total=search_result.total,
+        limit=limit,
+        offset=offset,
+        has_more=has_more,
+        total_is_exact=search_result.total_is_exact,
     )
-
 
 @router.get(
     "/history",

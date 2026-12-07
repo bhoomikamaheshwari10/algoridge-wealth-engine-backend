@@ -117,11 +117,19 @@ class SearchResultItem(BaseModel):
     source: Optional[str] = None
 
 
+
 class SearchResponse(BaseModel):
     query: str
     asset_type: Optional[AssetType] = None
     count: int
     results: List[SearchResultItem]
+
+    total: int = 0
+    limit: int = 15
+    offset: int = 0
+    has_more: bool = False
+    total_is_exact: bool = False
+
 
 
 class HistoryPoint(BaseModel):

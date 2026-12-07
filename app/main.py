@@ -11,10 +11,12 @@ from app.modules.module1_investor_profiling.routes import router as module1_rout
 from app.modules.module2_market_analysis.routes import router as module2_router
 from app.modules.module2_market_analysis.error_handlers import register_error_handlers
 from app.modules.module3_portfolio_optimization.routes import router as module3_router
+from app.modules.module2_market_analysis.services.registry import warm_provider_caches
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     Base.metadata.create_all(bind=engine)
+    warm_provider_caches()
     yield
 
 
